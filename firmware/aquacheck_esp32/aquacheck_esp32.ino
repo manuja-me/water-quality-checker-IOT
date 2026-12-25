@@ -4,15 +4,17 @@
  * Target: ESP32 Dev Module (Dual-Core Xtensa 240MHz)
  * 
  * Features:
- * - Synchronous 4-probe acquisition: pH, Turbidity, TDS/EC, Water Temperature (DS18B20)
+ * - Asynchronous 1 Hz 4-probe acquisition: pH, Turbidity, TDS/EC, Water Temperature (DS18B20)
  * - Time-Multiplexed Power Gating to prevent TDS AC interference on high-impedance pH probe
  * - Real-time physical temperature compensation (Nernstian pH & 25°C normalized TDS)
  * - FreeRTOS dual-core tasking: Core 0 (DSP & Sampling), Core 1 (OLED, MicroSD, Alerts)
+ * - Buffered MicroSD CSV logging with periodic flush and automatic reopen recovery
  * - SLS 614:2013 and WHO Drinking Water Benchmark Classification
  * ======================================================================================
  */
 
 #include <Arduino.h>
+#include <freertos/timers.h>
 #include <Wire.h>
 #include <SPI.h>
 #include <SD.h>
@@ -78,8 +80,18 @@ struct WaterQualityData {
   uint32_t timestampMs;
 };
 
+// --------------------------------------------------------------------------------------
+// Timing & Storage Configuration
+// --------------------------------------------------------------------------------------
+const uint32_t ACQUISITION_PERIOD_MS = 1000;
+const uint32_t BUZZER_PULSE_MS       = 80;
+const uint8_t  SD_FLUSH_INTERVAL     = 10; // Flush persistent MicroSD log every 10 samples (~10s)
+const char    *SD_LOG_PATH           = "/aquacheck_log.csv";
+const char    *SD_CSV_HEADER         = "Timestamp_ms,Temp_C,pH,Turbidity_NTU,TDS_ppm,Safety_Verdict";
+
 // Queue to transfer measurements from Core 0 to Core 1
 QueueHandle_t dataQueue;
+TimerHandle_t buzzerTimer = NULL;
 bool sdCardAvailable = false;
 
 // --------------------------------------------------------------------------------------
@@ -90,6 +102,8 @@ float computeCompensatedPH(float rawVoltage, float tempC);
 float computeTurbidityNTU(float rawVoltage);
 float computeCompensatedTDS(float rawVoltage, float tempC);
 WaterStatus evaluateWaterSafety(float ph, float tds, float ntu);
+void buzzerTimerCallback(TimerHandle_t xTimer);
+bool openLogFile(File &file);
 void TaskSensorAcquisition(void *pvParameters);
 void TaskHCIAndLogging(void *pvParameters);
 
@@ -115,8 +129,10 @@ void setup() {
   digitalWrite(PIN_LED_GREEN, LOW);
   digitalWrite(PIN_LED_RED, LOW);
 
-  // Initialize Temperature Sensor
+  // Initialize Temperature Sensor in non-blocking mode and start initial conversion
   tempSensor.begin();
+  tempSensor.setWaitForConversion(false);
+  tempSensor.requestTemperatures();
 
   // Initialize I2C OLED
   Wire.begin(21, 22);
@@ -139,16 +155,25 @@ void setup() {
     sdCardAvailable = true;
     Serial.println("[AquaCheck] MicroSD Card mounted successfully.");
     // Write CSV header if file doesn't exist
-    if (!SD.exists("/aquacheck_log.csv")) {
-      File logFile = SD.open("/aquacheck_log.csv", FILE_WRITE);
-      if (logFile) {
-        logFile.println("Timestamp_ms,Temp_C,pH,Turbidity_NTU,TDS_ppm,Safety_Verdict");
-        logFile.close();
+    if (!SD.exists(SD_LOG_PATH)) {
+      File headerFile = SD.open(SD_LOG_PATH, FILE_WRITE);
+      if (headerFile) {
+        headerFile.println(SD_CSV_HEADER);
+        headerFile.close();
       }
     }
   } else {
     Serial.println("[AquaCheck WARN] MicroSD Card failed to mount! Running in local-only mode.");
   }
+
+  // Create one-shot software timer for non-blocking 80ms alert buzzer pulse
+  buzzerTimer = xTimerCreate(
+    "BuzzerTimer",
+    pdMS_TO_TICKS(BUZZER_PULSE_MS),
+    pdFALSE,
+    NULL,
+    buzzerTimerCallback
+  );
 
   // Create Inter-task FreeRTOS Queue (capacity: 5 items)
   dataQueue = xQueueCreate(5, sizeof(WaterQualityData));
@@ -184,20 +209,55 @@ void loop() {
 }
 
 // --------------------------------------------------------------------------------------
+// Non-Blocking Alert Buzzer Timer & MicroSD File Helpers
+// --------------------------------------------------------------------------------------
+void buzzerTimerCallback(TimerHandle_t xTimer) {
+  (void)xTimer;
+  digitalWrite(PIN_BUZZER, LOW);
+}
+
+bool openLogFile(File &file) {
+  if (file) {
+    file.close();
+  }
+  if (!SD.exists(SD_LOG_PATH)) {
+    File headerFile = SD.open(SD_LOG_PATH, FILE_WRITE);
+    if (!headerFile) {
+      return false;
+    }
+    size_t headerWritten = headerFile.println(SD_CSV_HEADER);
+    headerFile.close();
+    if (headerWritten == 0) {
+      return false;
+    }
+  }
+  file = SD.open(SD_LOG_PATH, FILE_APPEND);
+  return (bool)file;
+}
+
+// --------------------------------------------------------------------------------------
 // Core 0: High-Priority Sensor Acquisition Task
 // --------------------------------------------------------------------------------------
 void TaskSensorAcquisition(void *pvParameters) {
+  (void)pvParameters;
+  const TickType_t samplePeriodTicks = pdMS_TO_TICKS(ACQUISITION_PERIOD_MS);
+  TickType_t lastWakeTime = xTaskGetTickCount();
+  float lastValidTempC = 25.0f;
+
   for (;;) {
     WaterQualityData data;
     data.timestampMs = millis();
 
-    // 1. Measure Liquid Temperature
-    tempSensor.requestTemperatures();
-    float temp = tempSensor.getTempCByIndex(0);
-    if (temp < -50.0f || temp > 100.0f) {
-      temp = 25.0f; // Fallback default if probe disconnected
+    // 1. Read completed asynchronous DS18B20 conversion and trigger the next one
+    if (tempSensor.isConversionComplete()) {
+      float temp = tempSensor.getTempCByIndex(0);
+      if (temp < -50.0f || temp > 100.0f) {
+        temp = 25.0f; // Fallback default if probe disconnected
+      }
+      lastValidTempC = temp;
+      tempSensor.requestTemperatures();
     }
-    data.temperatureC = temp;
+    data.temperatureC = lastValidTempC;
 
     // 2. Measure pH (Ensure TDS excitation is OFF to prevent galvanic interference)
     digitalWrite(PIN_TDS_GATE, LOW);
@@ -222,8 +282,8 @@ void TaskSensorAcquisition(void *pvParameters) {
     // 6. Push to Queue for Core 1 consumption
     xQueueSend(dataQueue, &data, pdMS_TO_TICKS(100));
 
-    // Yield for 1 second before next acquisition cycle
-    vTaskDelay(pdMS_TO_TICKS(1000));
+    // Anchor acquisition loop to a fixed 1.0 Hz (1000ms) cadence
+    vTaskDelayUntil(&lastWakeTime, samplePeriodTicks);
   }
 }
 
@@ -231,26 +291,37 @@ void TaskSensorAcquisition(void *pvParameters) {
 // Core 1: HCI, Display, Alerts & MicroSD Logging Task
 // --------------------------------------------------------------------------------------
 void TaskHCIAndLogging(void *pvParameters) {
+  (void)pvParameters;
   WaterQualityData data;
+  File logFile;
+  uint8_t bufferedSamples = 0;
+  uint8_t sdRetryBackoff = 0;
+
+  if (sdCardAvailable) {
+    if (!openLogFile(logFile)) {
+      Serial.println("[AquaCheck WARN] Failed to open MicroSD log file at startup; will retry.");
+      sdRetryBackoff = SD_FLUSH_INTERVAL;
+    }
+  }
 
   for (;;) {
     if (xQueueReceive(dataQueue, &data, portMAX_DELAY) == pdTRUE) {
-      
-      // Update Actuator Indicators
-      if (data.status == STATUS_SAFE || data.status == STATUS_PERMISSIBLE) {
+      bool isSafe = (data.status == STATUS_SAFE || data.status == STATUS_PERMISSIBLE);
+
+      // Update LED indicators immediately without blocking
+      if (isSafe) {
         digitalWrite(PIN_LED_GREEN, HIGH);
         digitalWrite(PIN_LED_RED, LOW);
+        if (buzzerTimer != NULL) {
+          xTimerStop(buzzerTimer, pdMS_TO_TICKS(10));
+        }
         digitalWrite(PIN_BUZZER, LOW);
       } else {
         digitalWrite(PIN_LED_GREEN, LOW);
         digitalWrite(PIN_LED_RED, HIGH);
-        // Beep buzzer for alert
-        digitalWrite(PIN_BUZZER, HIGH);
-        vTaskDelay(pdMS_TO_TICKS(80));
-        digitalWrite(PIN_BUZZER, LOW);
       }
 
-      // Render to 128x64 OLED Display
+      // Render to 128x64 OLED Display first (no pre-render buzzer delay)
       display.clearDisplay();
       display.setTextSize(1);
       display.setTextColor(SSD1306_WHITE);
@@ -311,13 +382,68 @@ void TaskHCIAndLogging(void *pvParameters) {
       Serial.printf("{\"temp\":%.1f,\"ph\":%.2f,\"turb\":%.1f,\"tds\":%d,\"status\":\"%s\"}\n",
                     data.temperatureC, data.pH, data.turbidityNTU, (int)data.tdsPPM, statusStr);
 
-      // Write to MicroSD Card if available
+      // Trigger non-blocking 80ms alert buzzer pulse after OLED & Serial output
+      if (!isSafe && buzzerTimer != NULL) {
+        digitalWrite(PIN_BUZZER, HIGH);
+        if (xTimerReset(buzzerTimer, pdMS_TO_TICKS(10)) != pdPASS) {
+          digitalWrite(PIN_BUZZER, LOW);
+        }
+      }
+
+      // Write to persistent MicroSD log handle and flush every SD_FLUSH_INTERVAL samples
       if (sdCardAvailable) {
-        File logFile = SD.open("/aquacheck_log.csv", FILE_APPEND);
-        if (logFile) {
-          logFile.printf("%lu,%.2f,%.2f,%.1f,%d,%s\n",
-                         data.timestampMs, data.temperatureC, data.pH, data.turbidityNTU, (int)data.tdsPPM, statusStr);
-          logFile.close();
+        char csvRow[128];
+        int rowLen = snprintf(csvRow, sizeof(csvRow), "%lu,%.2f,%.2f,%.1f,%d,%s\n",
+                              (unsigned long)data.timestampMs, data.temperatureC, data.pH,
+                              data.turbidityNTU, (int)data.tdsPPM, statusStr);
+
+        if (rowLen > 0 && rowLen < (int)sizeof(csvRow)) {
+          if (!logFile) {
+            if (sdRetryBackoff == 0) {
+              if (!openLogFile(logFile)) {
+                sdRetryBackoff = SD_FLUSH_INTERVAL;
+              }
+            } else {
+              sdRetryBackoff--;
+            }
+          }
+
+          if (logFile) {
+            logFile.clearWriteError();
+            size_t written = logFile.write((const uint8_t *)csvRow, (size_t)rowLen);
+            bool writeOk = (written == (size_t)rowLen) && (logFile.getWriteError() == 0);
+
+            if (!writeOk) {
+              Serial.println("[AquaCheck WARN] MicroSD write failed; attempting to reopen log file.");
+              bufferedSamples = 0;
+              if (openLogFile(logFile)) {
+                logFile.clearWriteError();
+                size_t retryWritten = logFile.write((const uint8_t *)csvRow, (size_t)rowLen);
+                writeOk = (retryWritten == (size_t)rowLen) && (logFile.getWriteError() == 0);
+              }
+            }
+
+            if (writeOk) {
+              bufferedSamples++;
+              if (bufferedSamples >= SD_FLUSH_INTERVAL) {
+                logFile.clearWriteError();
+                logFile.flush();
+                if (!logFile || logFile.getWriteError() != 0) {
+                  Serial.println("[AquaCheck WARN] MicroSD flush failed; reopening log file.");
+                  if (!openLogFile(logFile)) {
+                    sdRetryBackoff = SD_FLUSH_INTERVAL;
+                  }
+                }
+                bufferedSamples = 0;
+              }
+            } else {
+              if (logFile) {
+                logFile.close();
+              }
+              bufferedSamples = 0;
+              sdRetryBackoff = SD_FLUSH_INTERVAL;
+            }
+          }
         }
       }
     }
@@ -329,10 +455,16 @@ void TaskHCIAndLogging(void *pvParameters) {
 // --------------------------------------------------------------------------------------
 
 float readFilteredVoltage(uint8_t pin, int samples) {
+  if (samples <= 0) {
+    return 0.0f;
+  }
+  const TickType_t sampleDelayTicks = (pdMS_TO_TICKS(1) > 0) ? pdMS_TO_TICKS(1) : 1;
   uint32_t rawSum = 0;
   for (int i = 0; i < samples; i++) {
     rawSum += analogRead(pin);
-    delayMicroseconds(250);
+    if (i + 1 < samples) {
+      vTaskDelay(sampleDelayTicks);
+    }
   }
   float avgRaw = (float)rawSum / (float)samples;
   return (avgRaw / ADC_RESOLUTION) * VREF;

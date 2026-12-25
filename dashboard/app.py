@@ -96,7 +96,7 @@ HTML_TEMPLATE = """
         :root {
             --bg-color: #0F172A;
             --card-bg: #1E293B;
-            --accent-teal: #0D9488;
+            --accent-teal: #2DD4BF;
             --accent-blue: #38BDF8;
             --text-main: #F8FAFC;
             --text-muted: #94A3B8;
@@ -109,15 +109,22 @@ HTML_TEMPLATE = """
         }
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
         body { background: var(--bg-color); color: var(--text-main); padding: 24px; min-height: 100vh; }
+        :focus-visible { outline: 2px solid var(--accent-blue); outline-offset: 2px; }
+        .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
         .header { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; border-bottom: 1px solid var(--border-color); padding-bottom: 16px; margin-bottom: 20px; }
         .logo { font-size: 24px; font-weight: 800; color: var(--accent-blue); letter-spacing: 0.5px; }
         .header-meta { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+        .header-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
         .badge { padding: 5px 14px; border-radius: 999px; font-size: 12px; font-weight: 700; letter-spacing: 0.4px; border: 1px solid transparent; }
         .badge-connecting { background: #1E293B; color: #CBD5E1; border-color: #475569; }
         .badge-live { background: #064E3B; color: #6EE7B7; border-color: #10B981; }
         .badge-mock { background: #78350F; color: #FDE68A; border-color: #F59E0B; }
         .badge-stale { background: #7C2D12; color: #FDBA74; border-color: #F97316; }
         .badge-disconnected { background: #7F1D1D; color: #FCA5A5; border-color: #EF4444; }
+        .badge-paused { background: #334155; color: #F1F5F9; border-color: #64748B; }
+        .stream-toggle { background: #1E293B; color: #F8FAFC; border: 1px solid #64748B; border-radius: 8px; padding: 6px 14px; font-size: 12px; font-weight: 600; cursor: pointer; transition: background-color 0.2s ease, border-color 0.2s ease; }
+        .stream-toggle:hover { background: #334155; border-color: var(--accent-blue); }
+        .stream-toggle[aria-pressed="true"] { background: #0C4A6E; color: #E0F2FE; border-color: var(--accent-blue); }
         .last-updated { font-size: 12px; color: var(--text-muted); }
         .sample-banner { display: none; background: rgba(245, 158, 11, 0.14); border: 1px solid var(--amber-warn); color: #FDE68A; border-radius: 10px; padding: 10px 16px; margin-bottom: 18px; font-size: 13px; font-weight: 600; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
         .sample-banner.visible { display: flex; }
@@ -127,7 +134,7 @@ HTML_TEMPLATE = """
         .card-permissible { border-color: var(--warn-yellow); }
         .card-unsafe { border-color: var(--danger-red); }
         .card-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
-        .card-title { font-size: 13px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.7px; }
+        .card-title { font-size: 13px; font-weight: 400; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.7px; }
         .metric-badge { padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: 0.3px; border: 1px solid transparent; white-space: nowrap; }
         .metric-badge-neutral { background: rgba(100, 116, 139, 0.2); color: #CBD5E1; border-color: #475569; }
         .metric-badge-safe { background: rgba(34, 197, 94, 0.16); color: #86EFAC; border-color: var(--safe-green); }
@@ -137,87 +144,100 @@ HTML_TEMPLATE = """
         .card-unit { font-size: 14px; font-weight: 500; color: var(--accent-teal); }
         .card-subtext { font-size: 12px; color: var(--text-muted); margin-top: 8px; line-height: 1.4; }
         .status-box { background: var(--card-bg); border: 2px solid var(--neutral-slate); border-radius: 12px; padding: 24px; text-align: center; margin-bottom: 24px; transition: border-color 0.25s ease, background-color 0.25s ease; }
-        .status-title { font-size: 14px; color: var(--text-muted); text-transform: uppercase; margin-bottom: 6px; }
+        .status-title { font-size: 14px; font-weight: 400; color: var(--text-muted); text-transform: uppercase; margin-bottom: 6px; }
         .status-badge { font-size: 26px; font-weight: 800; color: #CBD5E1; letter-spacing: 0.8px; }
         .status-detail { font-size: 13px; color: var(--text-muted); margin-top: 10px; line-height: 1.45; }
         .status-benchmarks { display: flex; justify-content: space-around; flex-wrap: wrap; gap: 10px 18px; margin-top: 14px; font-size: 12px; color: var(--text-muted); border-top: 1px solid var(--border-color); padding-top: 12px; }
         .benchmark-item { display: inline-flex; gap: 6px; align-items: baseline; }
         .benchmark-label { color: var(--text-main); font-weight: 700; }
         .footer { font-size: 11px; color: var(--text-muted); text-align: center; margin-top: 36px; }
+        @media (prefers-reduced-motion: reduce) {
+            .card, .status-box, .stream-toggle { transition: none; }
+        }
     </style>
 </head>
 <body>
-    <div class="header">
+    <header class="header">
         <div>
-            <div class="logo">AQUACHECK</div>
+            <h1 class="logo">AQUACHECK</h1>
             <div style="font-size: 12px; color: var(--text-muted);">Portable Multi-Parameter Water Quality Monitor (ESP32)</div>
         </div>
         <div class="header-meta">
-            <div class="badge badge-connecting" id="conn-badge" data-state="CONNECTING">CONNECTING...</div>
+            <div class="header-controls">
+                <button type="button" id="stream-toggle" class="stream-toggle" aria-pressed="false">Pause live stream</button>
+                <div class="badge badge-connecting" role="status" aria-atomic="true" id="conn-badge" data-state="CONNECTING">CONNECTING...</div>
+            </div>
             <div class="last-updated" id="last-updated">Last updated: --</div>
         </div>
-    </div>
+    </header>
 
-    <div class="sample-banner" id="sample-banner" role="status">
-        <span>SIMULATED DEMO DATA — NOT LIVE WATER TELEMETRY</span>
-        <span id="sample-name">Active Vial: --</span>
-    </div>
+    <main>
+        <div id="status-live-region" class="sr-only" role="status" aria-atomic="true"></div>
+        <div id="alert-live-region" class="sr-only" role="alert" aria-atomic="true"></div>
 
-    <div class="status-box" id="status-card" data-state="CONNECTING">
-        <div class="status-title">Sri Lanka Standard SLS 614 &amp; WHO Classification</div>
-        <div class="status-badge" id="status-val">WAITING FOR TELEMETRY...</div>
-        <div class="status-detail" id="status-detail">Connecting to telemetry stream. No safety verdict is shown until verified sensor data arrives.</div>
-        <div class="status-benchmarks" id="status-benchmarks">
-            <span class="benchmark-item"><span class="benchmark-label">pH:</span> Safe 6.5 - 8.5 | Unsafe &lt; 6.5 or &gt; 8.5</span>
-            <span class="benchmark-item"><span class="benchmark-label">TDS:</span> Safe &lt;= 500 ppm | Permissible &gt; 500 ppm | Hazardous &gt; 1000 ppm</span>
-            <span class="benchmark-item"><span class="benchmark-label">Turbidity:</span> Safe &lt;= 2.0 NTU | Permissible &gt; 2.0 NTU | Unsafe &gt; 5.0 NTU</span>
+        <div class="sample-banner" id="sample-banner" role="status">
+            <span>SIMULATED DEMO DATA — NOT LIVE WATER TELEMETRY</span>
+            <span id="sample-name">Active Vial: --</span>
         </div>
-    </div>
 
-    <div class="grid">
-        <div class="card" id="ph-card" data-status="waiting">
-            <div class="card-header">
-                <div class="card-title">Acidity / Alkalinity</div>
-                <span class="metric-badge metric-badge-neutral" id="ph-badge">Waiting</span>
+        <div class="status-box" id="status-card" data-state="CONNECTING">
+            <h2 class="status-title">Sri Lanka Standard SLS 614 &amp; WHO Classification</h2>
+            <div class="status-badge" id="status-val">WAITING FOR TELEMETRY...</div>
+            <div class="status-detail" id="status-detail">Connecting to telemetry stream. No safety verdict is shown until verified sensor data arrives.</div>
+            <div class="status-benchmarks" id="status-benchmarks">
+                <span class="benchmark-item"><span class="benchmark-label">pH:</span> Safe 6.5 - 8.5 | Unsafe &lt; 6.5 or &gt; 8.5</span>
+                <span class="benchmark-item"><span class="benchmark-label">TDS:</span> Safe &lt;= 500 ppm | Permissible &gt; 500 ppm | Hazardous &gt; 1000 ppm</span>
+                <span class="benchmark-item"><span class="benchmark-label">Turbidity:</span> Safe &lt;= 2.0 NTU | Permissible &gt; 2.0 NTU | Unsafe &gt; 5.0 NTU</span>
             </div>
-            <div class="card-value"><span id="ph-val">--</span> <span class="card-unit">pH</span></div>
-            <div class="card-subtext">Safe: 6.5 - 8.5 pH</div>
         </div>
-        <div class="card" id="tds-card" data-status="waiting">
-            <div class="card-header">
-                <div class="card-title">Total Dissolved Solids</div>
-                <span class="metric-badge metric-badge-neutral" id="tds-badge">Waiting</span>
-            </div>
-            <div class="card-value"><span id="tds-val">--</span> <span class="card-unit">ppm</span></div>
-            <div class="card-subtext">Safe: &lt;= 500 ppm | Permissible: &lt;= 1000 ppm</div>
-        </div>
-        <div class="card" id="turb-card" data-status="waiting">
-            <div class="card-header">
-                <div class="card-title">Water Turbidity (Clarity)</div>
-                <span class="metric-badge metric-badge-neutral" id="turb-badge">Waiting</span>
-            </div>
-            <div class="card-value"><span id="turb-val">--</span> <span class="card-unit">NTU</span></div>
-            <div class="card-subtext">Safe: &lt;= 2.0 NTU | Permissible: &lt;= 5.0 NTU</div>
-        </div>
-        <div class="card" id="temp-card" data-status="reference">
-            <div class="card-header">
-                <div class="card-title">Sample Liquid Temperature</div>
-                <span class="metric-badge metric-badge-neutral" id="temp-badge">Reference</span>
-            </div>
-            <div class="card-value"><span id="temp-val">--</span> <span class="card-unit">°C</span></div>
-            <div class="card-subtext">Reference temperature for sensor calibration</div>
-        </div>
-    </div>
 
-    <div class="footer">
+        <div class="grid">
+            <div class="card" id="ph-card" data-status="waiting">
+                <div class="card-header">
+                    <h2 class="card-title">Acidity / Alkalinity</h2>
+                    <span class="metric-badge metric-badge-neutral" id="ph-badge">Waiting</span>
+                </div>
+                <div class="card-value"><span id="ph-val">--</span> <span class="card-unit">pH</span></div>
+                <div class="card-subtext">Safe: 6.5 - 8.5 pH</div>
+            </div>
+            <div class="card" id="tds-card" data-status="waiting">
+                <div class="card-header">
+                    <h2 class="card-title">Total Dissolved Solids</h2>
+                    <span class="metric-badge metric-badge-neutral" id="tds-badge">Waiting</span>
+                </div>
+                <div class="card-value"><span id="tds-val">--</span> <span class="card-unit">ppm</span></div>
+                <div class="card-subtext">Safe: &lt;= 500 ppm | Permissible: &lt;= 1000 ppm</div>
+            </div>
+            <div class="card" id="turb-card" data-status="waiting">
+                <div class="card-header">
+                    <h2 class="card-title">Water Turbidity (Clarity)</h2>
+                    <span class="metric-badge metric-badge-neutral" id="turb-badge">Waiting</span>
+                </div>
+                <div class="card-value"><span id="turb-val">--</span> <span class="card-unit">NTU</span></div>
+                <div class="card-subtext">Safe: &lt;= 2.0 NTU | Permissible: &lt;= 5.0 NTU</div>
+            </div>
+            <div class="card" id="temp-card" data-status="reference">
+                <div class="card-header">
+                    <h2 class="card-title">Sample Liquid Temperature</h2>
+                    <span class="metric-badge metric-badge-neutral" id="temp-badge">Reference</span>
+                </div>
+                <div class="card-value"><span id="temp-val">--</span> <span class="card-unit">°C</span></div>
+                <div class="card-subtext">Reference temperature for sensor calibration</div>
+            </div>
+        </div>
+    </main>
+
+    <footer class="footer">
         AquaCheck Embedded Systems Mini-Project | Technical Diagnostics Telemetry Engine
-    </div>
+    </footer>
 
     <script>
         const STALE_TIMEOUT_MS = 5000;
         // Synchronized with evaluateWaterSafety() in firmware/aquacheck_esp32/aquacheck_esp32.ino (L380-L395)
         const THRESHOLDS = {{ thresholds | tojson }};
+        const ALERT_STATUSES = new Set(['UNSAFE_PH', 'UNSAFE_TURBIDITY', 'HAZARDOUS_TDS']);
         const connBadge = document.getElementById('conn-badge');
+        const streamToggle = document.getElementById('stream-toggle');
         const lastUpdatedEl = document.getElementById('last-updated');
         const sampleBanner = document.getElementById('sample-banner');
         const sampleNameEl = document.getElementById('sample-name');
@@ -229,11 +249,16 @@ HTML_TEMPLATE = """
             tds: { card: document.getElementById('tds-card'), badge: document.getElementById('tds-badge') },
             turb: { card: document.getElementById('turb-card'), badge: document.getElementById('turb-badge') }
         };
+        const statusLiveRegion = document.getElementById('status-live-region');
+        const alertLiveRegion = document.getElementById('alert-live-region');
 
+        let evtSource = null;
         let connState = 'CONNECTING';
         let staleTimer = null;
         let lastUpdatedLabel = null;
         let activeServerError = null;
+        let lastStatus = null;
+        let isPaused = false;
 
         function clearStaleTimer() {
             if (staleTimer !== null) {
@@ -254,7 +279,9 @@ HTML_TEMPLATE = """
             connState = state;
             connBadge.dataset.state = state;
             connBadge.className = 'badge ' + cssClass;
-            connBadge.textContent = text;
+            if (connBadge.textContent !== text) {
+                connBadge.textContent = text;
+            }
             statusCard.dataset.state = state;
         }
 
@@ -291,8 +318,11 @@ HTML_TEMPLATE = """
 
         function armStaleWatchdog(detailOnTimeout) {
             clearStaleTimer();
+            if (isPaused) {
+                return;
+            }
             staleTimer = setTimeout(() => {
-                if (connState !== 'DISCONNECTED') {
+                if (!isPaused && connState !== 'DISCONNECTED') {
                     setStaleState(detailOnTimeout);
                 }
             }, STALE_TIMEOUT_MS);
@@ -336,6 +366,22 @@ HTML_TEMPLATE = """
             permissible: { label: 'Permissible', cardClass: 'card-permissible', badgeClass: 'metric-badge-permissible' },
             unsafe: { label: 'Unsafe', cardClass: 'card-unsafe', badgeClass: 'metric-badge-unsafe' }
         };
+
+        function announceVerdictTransition(status, verdict, isMock) {
+            if (status === lastStatus) {
+                return;
+            }
+            lastStatus = status;
+            const prefix = isMock ? 'Simulated water quality' : 'Water quality';
+            const message = `${prefix}: ${verdict.label}. ${verdict.detail}`;
+            if (ALERT_STATUSES.has(status)) {
+                statusLiveRegion.textContent = '';
+                alertLiveRegion.textContent = message;
+            } else {
+                alertLiveRegion.textContent = '';
+                statusLiveRegion.textContent = message;
+            }
+        }
 
         function evaluateMetricState(metric, value) {
             if (metric === 'ph') {
@@ -396,109 +442,153 @@ HTML_TEMPLATE = """
             statusDetail.textContent = isMock
                 ? '[SIMULATED] ' + verdict.detail
                 : verdict.detail;
+            announceVerdictTransition(status, verdict, isMock);
         }
 
-        const evtSource = new EventSource('/stream');
-        armStaleWatchdog('No telemetry received within 5 seconds of connecting. Check ESP32 connection and server status.');
-
-        evtSource.onopen = function() {
-            if (!activeServerError && connState !== 'LIVE' && connState !== 'MOCK') {
-                setConnectingState('Telemetry stream connected. Waiting for first sensor reading...');
-                armStaleWatchdog('Stream is open but no valid telemetry arrived within 5 seconds. Verify ESP32 serial output (115200 baud).');
+        function closeStream() {
+            clearStaleTimer();
+            if (evtSource) {
+                evtSource.close();
+                evtSource = null;
             }
-        };
+        }
 
-        evtSource.addEventListener('status', function(event) {
-            if (!event.data) return;
-            try {
-                const payload = JSON.parse(event.data);
-                if (payload.state === 'CONNECTED') {
-                    activeServerError = null;
-                    setConnectingState(payload.message || 'Serial port open. Waiting for ESP32 telemetry...');
-                    armStaleWatchdog('Serial port is open but no valid telemetry arrived within 5 seconds. Check ESP32 power and baud rate (115200).');
-                } else if (payload.state === 'CONNECTING' && !activeServerError && connState !== 'LIVE' && connState !== 'MOCK') {
-                    setConnectingState(payload.message || 'Opening telemetry source...');
-                    armStaleWatchdog('Timed out waiting for telemetry source.');
+        function connectStream() {
+            if (isPaused) {
+                return;
+            }
+            closeStream();
+            const currentSource = new EventSource('/stream');
+            evtSource = currentSource;
+            armStaleWatchdog('No telemetry received within 5 seconds of connecting. Check ESP32 connection and server status.');
+
+            evtSource.onopen = function() {
+                if (isPaused || evtSource !== currentSource) return;
+                if (!activeServerError && connState !== 'LIVE' && connState !== 'MOCK') {
+                    setConnectingState('Telemetry stream connected. Waiting for first sensor reading...');
+                    armStaleWatchdog('Stream is open but no valid telemetry arrived within 5 seconds. Verify ESP32 serial output (115200 baud).');
                 }
-            } catch (err) {
-                // Ignore malformed status event
-            }
-        });
+            };
 
-        evtSource.addEventListener('error', function(event) {
-            if (!event.data) {
-                return;
-            }
-            try {
-                const payload = JSON.parse(event.data);
-                activeServerError = payload;
+            evtSource.addEventListener('status', function(event) {
+                if (isPaused || evtSource !== currentSource || !event.data) return;
+                try {
+                    const payload = JSON.parse(event.data);
+                    if (payload.state === 'CONNECTED') {
+                        activeServerError = null;
+                        setConnectingState(payload.message || 'Serial port open. Waiting for ESP32 telemetry...');
+                        armStaleWatchdog('Serial port is open but no valid telemetry arrived within 5 seconds. Check ESP32 power and baud rate (115200).');
+                    } else if (payload.state === 'CONNECTING' && !activeServerError && connState !== 'LIVE' && connState !== 'MOCK') {
+                        setConnectingState(payload.message || 'Opening telemetry source...');
+                        armStaleWatchdog('Timed out waiting for telemetry source.');
+                    }
+                } catch (err) {
+                    // Ignore malformed status event
+                }
+            });
+
+            evtSource.addEventListener('error', function(event) {
+                if (isPaused || evtSource !== currentSource || !event.data) {
+                    return;
+                }
+                try {
+                    const payload = JSON.parse(event.data);
+                    activeServerError = payload;
+                    setDisconnectedState(
+                        payload.message || 'Serial telemetry error.',
+                        payload.recovery || 'Check the ESP32 USB cable and serial port configuration.'
+                    );
+                } catch (err) {
+                    activeServerError = { message: 'Received an error from the telemetry server.' };
+                    setDisconnectedState(activeServerError.message, 'Check server logs and serial port settings.');
+                }
+            });
+
+            evtSource.onerror = function(event) {
+                if (isPaused || evtSource !== currentSource) {
+                    return;
+                }
+                if (event && event.data) {
+                    return;
+                }
+                if (activeServerError) {
+                    setDisconnectedState(
+                        activeServerError.message,
+                        activeServerError.recovery
+                    );
+                    return;
+                }
                 setDisconnectedState(
-                    payload.message || 'Serial telemetry error.',
-                    payload.recovery || 'Check the ESP32 USB cable and serial port configuration.'
+                    'Lost connection to telemetry server.',
+                    'Verify that dashboard/app.py is running and refresh once restored.'
                 );
-            } catch (err) {
-                activeServerError = { message: 'Received an error from the telemetry server.' };
-                setDisconnectedState(activeServerError.message, 'Check server logs and serial port settings.');
-            }
-        });
+            };
 
-        evtSource.onerror = function(event) {
-            if (event && event.data) {
-                return;
-            }
-            if (activeServerError) {
-                setDisconnectedState(
-                    activeServerError.message,
-                    activeServerError.recovery
-                );
-                return;
-            }
-            setDisconnectedState(
-                'Lost connection to telemetry server.',
-                'Verify that dashboard/app.py is running and refresh once restored.'
-            );
-        };
+            evtSource.onmessage = function(event) {
+                if (isPaused || evtSource !== currentSource) {
+                    return;
+                }
+                let data;
+                try {
+                    data = JSON.parse(event.data);
+                } catch (err) {
+                    return;
+                }
 
-        evtSource.onmessage = function(event) {
-            let data;
-            try {
-                data = JSON.parse(event.data);
-            } catch (err) {
-                return;
-            }
+                if (
+                    typeof data.ph !== 'number' ||
+                    typeof data.tds !== 'number' ||
+                    typeof data.turb !== 'number' ||
+                    typeof data.temp !== 'number'
+                ) {
+                    return;
+                }
 
-            if (
-                typeof data.ph !== 'number' ||
-                typeof data.tds !== 'number' ||
-                typeof data.turb !== 'number' ||
-                typeof data.temp !== 'number'
-            ) {
-                return;
-            }
+                activeServerError = null;
+                document.getElementById('ph-val').textContent = data.ph.toFixed(2);
+                document.getElementById('tds-val').textContent = Math.round(data.tds);
+                document.getElementById('turb-val').textContent = data.turb.toFixed(1);
+                document.getElementById('temp-val').textContent = data.temp.toFixed(1);
 
-            activeServerError = null;
-            document.getElementById('ph-val').textContent = data.ph.toFixed(2);
-            document.getElementById('tds-val').textContent = Math.round(data.tds);
-            document.getElementById('turb-val').textContent = data.turb.toFixed(1);
-            document.getElementById('temp-val').textContent = data.temp.toFixed(1);
+                lastUpdatedLabel = formatTimestamp(data.timestamp);
+                lastUpdatedEl.textContent = 'Last updated: ' + lastUpdatedLabel;
 
-            lastUpdatedLabel = formatTimestamp(data.timestamp);
-            lastUpdatedEl.textContent = 'Last updated: ' + lastUpdatedLabel;
+                const isMock = data.mode === 'mock';
+                if (isMock) {
+                    setBadge('MOCK', 'SIMULATION / MOCK MODE', 'badge-mock');
+                    sampleBanner.classList.add('visible');
+                    const nextSampleText = 'Active Vial: ' + (data.sample_name || 'Simulated Sample');
+                    if (sampleNameEl.textContent !== nextSampleText) {
+                        sampleNameEl.textContent = nextSampleText;
+                    }
+                } else {
+                    setBadge('LIVE', 'LIVE SERIAL', 'badge-live');
+                    sampleBanner.classList.remove('visible');
+                }
 
-            const isMock = data.mode === 'mock';
-            if (isMock) {
-                setBadge('MOCK', 'SIMULATION / MOCK MODE', 'badge-mock');
-                sampleBanner.classList.add('visible');
-                sampleNameEl.textContent = 'Active Vial: ' + (data.sample_name || 'Simulated Sample');
+                updateMetricCards(data);
+                applyVerdict(data.status, isMock);
+                armStaleWatchdog('Telemetry stream stalled for more than 5 seconds. Check ESP32 connection or restart the server.');
+            };
+        }
+
+        streamToggle.addEventListener('click', function() {
+            if (!isPaused) {
+                isPaused = true;
+                closeStream();
+                streamToggle.setAttribute('aria-pressed', 'true');
+                streamToggle.textContent = 'Resume live stream';
+                setBadge('PAUSED', 'STREAM PAUSED', 'badge-paused');
             } else {
-                setBadge('LIVE', 'LIVE SERIAL', 'badge-live');
-                sampleBanner.classList.remove('visible');
+                isPaused = false;
+                streamToggle.setAttribute('aria-pressed', 'false');
+                streamToggle.textContent = 'Pause live stream';
+                setConnectingState('Resuming live telemetry stream...');
+                connectStream();
             }
+        });
 
-            updateMetricCards(data);
-            applyVerdict(data.status, isMock);
-            armStaleWatchdog('Telemetry stream stalled for more than 5 seconds. Check ESP32 connection or restart the server.');
-        };
+        connectStream();
     </script>
 </body>
 </html>
