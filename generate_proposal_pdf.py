@@ -170,6 +170,31 @@ def create_pdf(filename="AquaCheck_Project_Proposal.pdf"):
         textColor=colors.white,
     )
 
+    def build_data_table_style(header_bg, total_row_bg=None):
+        commands = [
+            ("BACKGROUND", (0, 0), (-1, 0), header_bg),
+            ("ALIGN", (0, 0), (-1, -1), "LEFT"),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            (
+                "ROWBACKGROUNDS",
+                (0, 1),
+                (-1, -2 if total_row_bg is not None else -1),
+                [colors.white, c_light],
+            ),
+        ]
+        if total_row_bg is not None:
+            commands.append(("BACKGROUND", (0, -1), (-1, -1), total_row_bg))
+        commands.extend(
+            [
+                ("GRID", (0, 0), (-1, -1), 0.5, c_border),
+                ("TOPPADDING", (0, 0), (-1, -1), 2.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ]
+        )
+        return TableStyle(commands)
+
     story = []
 
     # ---------------------------------------------------------
@@ -350,21 +375,7 @@ def create_pdf(filename="AquaCheck_Project_Proposal.pdf"):
         ],
     ]
     t_pin = Table(pin_data, colWidths=[105, 120, 110, 120, 77])
-    t_pin.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, 0), c_primary),
-                ("ALIGN", (0, 0), (-1, -1), "LEFT"),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, c_light]),
-                ("GRID", (0, 0), (-1, -1), 0.5, c_border),
-                ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
-                ("LEFTPADDING", (0, 0), (-1, -1), 5),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-            ]
-        )
-    )
+    t_pin.setStyle(build_data_table_style(c_primary))
     story.append(t_pin)
 
     # ---------------------------------------------------------
@@ -464,21 +475,7 @@ def create_pdf(filename="AquaCheck_Project_Proposal.pdf"):
         ],
     ]
     t_thresh = Table(thresh_data, colWidths=[115, 95, 125, 110, 87])
-    t_thresh.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, 0), c_secondary),
-                ("ALIGN", (0, 0), (-1, -1), "LEFT"),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, c_light]),
-                ("GRID", (0, 0), (-1, -1), 0.5, c_border),
-                ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
-                ("LEFTPADDING", (0, 0), (-1, -1), 5),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-            ]
-        )
-    )
+    t_thresh.setStyle(build_data_table_style(c_secondary))
     story.append(t_thresh)
 
     # ---------------------------------------------------------
@@ -636,22 +633,7 @@ def create_pdf(filename="AquaCheck_Project_Proposal.pdf"):
         ],
     ]
     t_bom = Table(bom_data, colWidths=[165, 26, 95, 95, 151])
-    t_bom.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, 0), c_primary),
-                ("ALIGN", (0, 0), (-1, -1), "LEFT"),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, c_light]),
-                ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#E2E8F0")),
-                ("GRID", (0, 0), (-1, -1), 0.5, c_border),
-                ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
-                ("LEFTPADDING", (0, 0), (-1, -1), 5),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-            ]
-        )
-    )
+    t_bom.setStyle(build_data_table_style(c_primary, total_row_bg=colors.HexColor("#E2E8F0")))
     story.append(t_bom)
 
     # ---------------------------------------------------------
@@ -735,21 +717,7 @@ def create_pdf(filename="AquaCheck_Project_Proposal.pdf"):
         ],
     ]
     t_plan = Table(plan_data, colWidths=[120, 235, 177])
-    t_plan.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, 0), c_secondary),
-                ("ALIGN", (0, 0), (-1, -1), "LEFT"),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, c_light]),
-                ("GRID", (0, 0), (-1, -1), 0.5, c_border),
-                ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
-                ("LEFTPADDING", (0, 0), (-1, -1), 5),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-            ]
-        )
-    )
+    t_plan.setStyle(build_data_table_style(c_secondary))
     story.append(t_plan)
 
     # ---------------------------------------------------------
@@ -803,21 +771,7 @@ def create_pdf(filename="AquaCheck_Project_Proposal.pdf"):
         ],
     ]
     t_demo = Table(demo_data, colWidths=[130, 90, 95, 107, 110])
-    t_demo.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, 0), c_secondary),
-                ("ALIGN", (0, 0), (-1, -1), "LEFT"),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, c_light]),
-                ("GRID", (0, 0), (-1, -1), 0.5, c_border),
-                ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
-                ("LEFTPADDING", (0, 0), (-1, -1), 5),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-            ]
-        )
-    )
+    t_demo.setStyle(build_data_table_style(c_secondary))
     story.append(t_demo)
 
     # ---------------------------------------------------------
