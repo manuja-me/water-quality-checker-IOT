@@ -50,6 +50,9 @@ jobs:
       - name: Lint Python with Ruff
         run: ruff check .
 
+      - name: Check Python formatting with Ruff
+        run: ruff format --check .
+
   firmware:
     name: ESP32 Firmware Compile
     runs-on: ubuntu-latest

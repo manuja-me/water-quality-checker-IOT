@@ -1,6 +1,17 @@
 # AGENTS.md
 
-Local development and verification commands for `water-quality-checker-IOT`.
+Local development, pre-commit hooks, and verification commands for `water-quality-checker-IOT`.
+
+## Local Checks and Pre-Commit Hooks
+
+This repository uses [Lefthook](https://github.com/evilmartians/lefthook) and [Ruff](https://docs.astral.sh/ruff/) for Python linting and formatting. Node.js is not required.
+
+```bash
+uv tool install lefthook
+uv tool install ruff
+lefthook install
+lefthook run pre-commit
+```
 
 ## Python Environment
 
@@ -16,7 +27,7 @@ To install only the dashboard dependencies (as documented in `README.md`):
 cd dashboard && pip install -r requirements.txt
 ```
 
-## Python Verification Commands
+## Python Verification Commands (CI Parity)
 
 Run these commands from the repository root:
 
@@ -30,8 +41,15 @@ python3 -m py_compile \
 # 2. Run calibration model simulation
 python3 simulation/calibration_models.py
 
-# 3. Strict linting with Ruff
+# 3. Strict linting and format check with Ruff
 ruff check .
+ruff format --check .
+```
+
+To auto-format Python files locally:
+
+```bash
+ruff format .
 ```
 
 ## ESP32 Firmware Verification (`arduino-cli`)
