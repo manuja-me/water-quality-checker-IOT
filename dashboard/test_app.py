@@ -23,6 +23,7 @@ import serial
 def _reset_dashboard_state():
     yield
     dashboard_app.broadcaster.stop()
+    dashboard_app.shutdown_serial_broadcaster()
     dashboard_app.app.config["MOCK_MODE"] = False
     dashboard_app.app.config["SERIAL_PORT"] = None
     dashboard_app.app.config["MAX_SSE_CLIENTS"] = dashboard_app.MAX_SSE_CLIENTS
@@ -453,3 +454,333 @@ class TestSharedBroadcasterAndClientCap:
             writer_thread.join(timeout=2)
             os.close(master_fd)
             os.close(slave_fd)
+
+
+class TestSharedSerialBroadcaster:
+    def test_ten_concurrent_stream_clients_open_serial_once_and_receive_identical_payloads(self):
+        num_clients = 10
+        num_frames = 5
+        open_count = 0
+        parse_count = 0
+        orig_loads = json.loads
+        count_lock = threading.Lock()
+        all_connected = threading.Event()
+        ready_to_emit = threading.Event()
+        connected_clients = 0
+
+        frames_to_send = [
+            f'{{"temp":25.{i},"ph":7.1{i},"turb":1.{i},"tds":{180 + i},"status":"SAFE"}}\n'.encode()
+            for i in range(num_frames)
+        ]
+
+        def fake_serial_factory(*args, **kwargs):
+            nonlocal open_count
+            with count_lock:
+                open_count += 1
+            ser = MagicMock()
+            idx = 0
+
+            def fake_readline():
+                nonlocal idx
+                ready_to_emit.wait(timeout=5.0)
+                if idx < num_frames:
+                    line = frames_to_send[idx]
+                    idx += 1
+                    return line
+                raise serial.SerialException("End of stream")
+
+            ser.readline.side_effect = fake_readline
+            return ser
+
+        def counting_loads(raw, *args, **kwargs):
+            nonlocal parse_count
+            with count_lock:
+                parse_count += 1
+            return orig_loads(raw, *args, **kwargs)
+
+        dashboard_app.app.config["MOCK_MODE"] = False
+        dashboard_app.app.config["SERIAL_PORT"] = "/dev/ttyUSB0"
+
+        results = []
+        errors = []
+
+        def client_worker():
+            nonlocal connected_clients
+            try:
+                client = dashboard_app.app.test_client()
+                resp = client.get("/stream", buffered=False)
+                assert resp.status_code == 200
+                assert resp.mimetype == "text/event-stream"
+
+                client_payloads = []
+                for raw_chunk in resp.response:
+                    chunk = raw_chunk.decode("utf-8") if isinstance(raw_chunk, bytes) else raw_chunk
+                    ev_name = "message"
+                    data_lines = []
+                    for line in chunk.strip().splitlines():
+                        if line.startswith("event:"):
+                            ev_name = line.split(":", 1)[1].strip()
+                        elif line.startswith("data:"):
+                            data_lines.append(line.split(":", 1)[1].strip())
+                    payload = orig_loads("\n".join(data_lines))
+                    if ev_name == "status" and payload.get("state") == "CONNECTED":
+                        with count_lock:
+                            connected_clients += 1
+                            if connected_clients == num_clients:
+                                all_connected.set()
+                    elif ev_name == "message":
+                        client_payloads.append(payload)
+                resp.close()
+                with count_lock:
+                    results.append(client_payloads)
+            except Exception as exc:
+                with count_lock:
+                    errors.append(exc)
+
+        with (
+            patch("serial.Serial", side_effect=fake_serial_factory),
+            patch("app.json.loads", side_effect=counting_loads),
+        ):
+            threads = [threading.Thread(target=client_worker) for _ in range(num_clients)]
+            for t in threads:
+                t.start()
+            assert all_connected.wait(timeout=5.0), (
+                f"Only {connected_clients}/{num_clients} connected"
+            )
+            ready_to_emit.set()
+            for t in threads:
+                t.join(timeout=5.0)
+                assert not t.is_alive()
+
+        assert not errors
+        assert open_count == 1
+        assert parse_count == num_frames
+        assert len(results) == num_clients
+        assert all(len(r) == num_frames for r in results)
+        assert all(r == results[0] for r in results)
+
+    def test_closing_all_clients_unregisters_subscribers_and_reconnect_reuses_reader(self):
+        open_count = 0
+        line_queue = queue.Queue()
+
+        def fake_serial_factory(*args, **kwargs):
+            nonlocal open_count
+            open_count += 1
+            ser = MagicMock()
+
+            def fake_readline():
+                try:
+                    return line_queue.get(timeout=0.05)
+                except queue.Empty:
+                    return b""
+
+            ser.readline.side_effect = fake_readline
+            return ser
+
+        with patch("serial.Serial", side_effect=fake_serial_factory):
+            gens = [dashboard_app.generate_serial_stream("/dev/ttyUSB0") for _ in range(3)]
+            for gen in gens:
+                # Consume initial status frame(s) until CONNECTED
+                while True:
+                    ev_name, payload = _parse_sse_chunk(next(gen))
+                    if ev_name == "status" and payload.get("state") == "CONNECTED":
+                        break
+
+            broadcaster = dashboard_app.get_serial_broadcaster("/dev/ttyUSB0")
+            assert broadcaster.subscriber_count == 3
+            assert open_count == 1
+
+            for gen in gens:
+                gen.close()
+
+            assert broadcaster.subscriber_count == 0
+            assert not broadcaster.is_stopped()
+
+            # Reconnect a fresh client and verify it reuses the same serial handle
+            reconnected = dashboard_app.generate_serial_stream("/dev/ttyUSB0")
+            ev_name, payload = _parse_sse_chunk(next(reconnected))
+            assert ev_name == "status" and payload["state"] == "CONNECTED"
+            assert broadcaster.subscriber_count == 1
+            assert open_count == 1
+
+            line_queue.put(b'{"temp":25.0,"ph":7.12,"turb":0.8,"tds":150,"status":"SAFE"}\n')
+            ev_name, payload = _parse_sse_chunk(next(reconnected))
+            assert ev_name == "message"
+            assert payload["ph"] == 7.12
+            assert payload["mode"] == "live"
+
+            reconnected.close()
+            assert broadcaster.subscriber_count == 0
+
+    def test_shutdown_closes_serial_handle_cleanly(self):
+        fake_ser = MagicMock()
+        read_entered = threading.Event()
+
+        def fake_readline():
+            read_entered.set()
+            return b""
+
+        fake_ser.readline.side_effect = fake_readline
+
+        with patch("serial.Serial", return_value=fake_ser):
+            gen = dashboard_app.generate_serial_stream("/dev/ttyUSB0")
+            while True:
+                ev_name, payload = _parse_sse_chunk(next(gen))
+                if ev_name == "status" and payload.get("state") == "CONNECTED":
+                    break
+
+            assert read_entered.wait(timeout=2.0)
+            broadcaster = dashboard_app.get_serial_broadcaster("/dev/ttyUSB0")
+
+            dashboard_app.shutdown_serial_broadcaster()
+
+            fake_ser.close.assert_called_once()
+            assert broadcaster.is_stopped()
+            # Generator terminates cleanly on shutdown sentinel
+            remaining = list(gen)
+            assert remaining == []
+            assert broadcaster.subscriber_count == 0
+
+    def test_serial_exception_on_readline_closes_serial_and_notifies_clients(self):
+        fake_ser = MagicMock()
+        trigger_error = threading.Event()
+
+        def fake_readline():
+            if trigger_error.wait(timeout=0.05):
+                raise serial.SerialException("USB cable unplugged")
+            return b""
+
+        fake_ser.readline.side_effect = fake_readline
+
+        with patch("serial.Serial", return_value=fake_ser):
+            gen1 = dashboard_app.generate_serial_stream("/dev/ttyUSB0")
+            gen2 = dashboard_app.generate_serial_stream("/dev/ttyUSB0")
+            for gen in (gen1, gen2):
+                while True:
+                    ev_name, payload = _parse_sse_chunk(next(gen))
+                    if ev_name == "status" and payload.get("state") == "CONNECTED":
+                        break
+
+            broadcaster = dashboard_app.get_serial_broadcaster("/dev/ttyUSB0")
+            trigger_error.set()
+
+            rem1 = list(gen1)
+            rem2 = list(gen2)
+
+            assert len(rem1) == 1
+            assert len(rem2) == 1
+            ev1, data1 = _parse_sse_chunk(rem1[0])
+            ev2, data2 = _parse_sse_chunk(rem2[0])
+            assert ev1 == "error" and data1["state"] == "DISCONNECTED"
+            assert ev2 == "error" and data2["state"] == "DISCONNECTED"
+            assert "USB cable unplugged" in data1["message"]
+            fake_ser.close.assert_called_once()
+            assert broadcaster.subscriber_count == 0
+
+    def test_slow_consumer_evicts_oldest_frames_without_blocking_fast_consumer(self):
+        line_queue = queue.Queue()
+        fake_ser = MagicMock()
+
+        def fake_readline():
+            try:
+                return line_queue.get(timeout=0.05)
+            except queue.Empty:
+                return b""
+
+        fake_ser.readline.side_effect = fake_readline
+
+        with patch("serial.Serial", return_value=fake_ser):
+            broadcaster = dashboard_app.SerialBroadcaster(
+                "/dev/ttyUSB0", read_timeout=0.05, queue_maxsize=4
+            )
+            fast_q, fast_init = broadcaster.subscribe()
+            slow_q, slow_init = broadcaster.subscribe()
+
+            # Wait until both subscribers have observed CONNECTED (via initial_frames or queue)
+            for q, init_frames in ((fast_q, fast_init), (slow_q, slow_init)):
+                connected = any(
+                    _parse_sse_chunk(f)[0] == "status"
+                    and _parse_sse_chunk(f)[1].get("state") == "CONNECTED"
+                    for f in init_frames
+                )
+                while not connected:
+                    frame = q.get(timeout=2.0)
+                    ev_name, payload = _parse_sse_chunk(frame)
+                    if ev_name == "status" and payload.get("state") == "CONNECTED":
+                        connected = True
+
+            # Emit 10 frames while fast consumer reads immediately and slow consumer stalls
+            fast_tds = []
+            for idx in range(10):
+                line_queue.put(
+                    f'{{"temp":25.0,"ph":7.0,"turb":1.0,"tds":{100 + idx},"status":"SAFE"}}\n'.encode()
+                )
+                frame = fast_q.get(timeout=2.0)
+                ev_name, payload = _parse_sse_chunk(frame)
+                assert ev_name == "message"
+                fast_tds.append(payload["tds"])
+
+            assert fast_tds == [100 + idx for idx in range(10)]
+            assert slow_q.qsize() == 4
+
+            # Once slow consumer resumes, it gets the 4 newest frames (106..109)
+            slow_tds = []
+            while not slow_q.empty():
+                ev_name, payload = _parse_sse_chunk(slow_q.get_nowait())
+                assert ev_name == "message"
+                slow_tds.append(payload["tds"])
+            assert slow_tds == [106, 107, 108, 109]
+
+            broadcaster.unsubscribe(fast_q)
+            broadcaster.unsubscribe(slow_q)
+            broadcaster.stop()
+
+    def test_lock_not_held_during_serial_open_or_readline(self):
+        lock_free_on_open = False
+        lock_free_on_readline = False
+        broadcaster = dashboard_app.SerialBroadcaster("/dev/ttyUSB0", read_timeout=0.05)
+
+        def fake_serial_factory(*args, **kwargs):
+            nonlocal lock_free_on_open
+            acquired = broadcaster._lock.acquire(blocking=False)
+            if acquired:
+                lock_free_on_open = True
+                broadcaster._lock.release()
+            ser = MagicMock()
+
+            def fake_readline():
+                nonlocal lock_free_on_readline
+                acquired_rl = broadcaster._lock.acquire(blocking=False)
+                if acquired_rl:
+                    lock_free_on_readline = True
+                    broadcaster._lock.release()
+                raise serial.SerialException("done")
+
+            ser.readline.side_effect = fake_readline
+            return ser
+
+        with patch("serial.Serial", side_effect=fake_serial_factory):
+            sub_q, _ = broadcaster.subscribe()
+            while sub_q.get(timeout=2.0) is not None:
+                pass
+            broadcaster.unsubscribe(sub_q)
+            broadcaster.stop()
+
+        assert lock_free_on_open is True
+        assert lock_free_on_readline is True
+
+    def test_reader_loop_does_not_call_time_sleep(self):
+        fake_ser = MagicMock()
+        fake_ser.readline.side_effect = [
+            b'{"temp":25.0,"ph":7.2,"turb":1.0,"tds":200,"status":"SAFE"}\n',
+            serial.SerialException("done"),
+        ]
+
+        with (
+            patch("serial.Serial", return_value=fake_ser),
+            patch("app.time.sleep") as mock_sleep,
+        ):
+            frames = list(dashboard_app.generate_serial_stream("/dev/ttyUSB0"))
+
+        assert len(frames) == 4
+        mock_sleep.assert_not_called()
