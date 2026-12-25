@@ -6,23 +6,54 @@ or simulates realistic multi-vial liquid sample testing in mock mode.
 """
 
 import argparse
+import atexit
 import json
+import queue
 import random
+import threading
 import time
 from datetime import datetime, timezone
 
 from flask import Flask, Response, render_template_string
 
 app = Flask(__name__)
-app.config['MOCK_MODE'] = False
-app.config['SERIAL_PORT'] = None
+app.config["MOCK_MODE"] = False
+app.config["SERIAL_PORT"] = None
 
 # Sample Simulation Profiles (for Demo / Mock Mode)
 SAMPLE_PROFILES = [
-    {"name": "Vial A: Deionized Water", "temp": 24.8, "ph": 7.05, "turb": 0.2, "tds": 15, "status": "SAFE"},
-    {"name": "Vial B: Municipal Tap Water", "temp": 25.1, "ph": 7.34, "turb": 1.4, "tds": 195, "status": "SAFE"},
-    {"name": "Vial C: Muddy Silt Runoff", "temp": 24.9, "ph": 6.92, "turb": 46.8, "tds": 320, "status": "UNSAFE_TURBIDITY"},
-    {"name": "Vial D: High-Saline Well", "temp": 25.5, "ph": 8.35, "turb": 1.8, "tds": 1380, "status": "HAZARDOUS_TDS"},
+    {
+        "name": "Vial A: Deionized Water",
+        "temp": 24.8,
+        "ph": 7.05,
+        "turb": 0.2,
+        "tds": 15,
+        "status": "SAFE",
+    },
+    {
+        "name": "Vial B: Municipal Tap Water",
+        "temp": 25.1,
+        "ph": 7.34,
+        "turb": 1.4,
+        "tds": 195,
+        "status": "SAFE",
+    },
+    {
+        "name": "Vial C: Muddy Silt Runoff",
+        "temp": 24.9,
+        "ph": 6.92,
+        "turb": 46.8,
+        "tds": 320,
+        "status": "UNSAFE_TURBIDITY",
+    },
+    {
+        "name": "Vial D: High-Saline Well",
+        "temp": 25.5,
+        "ph": 8.35,
+        "turb": 1.8,
+        "tds": 1380,
+        "status": "HAZARDOUS_TDS",
+    },
 ]
 
 HTML_TEMPLATE = """
@@ -378,7 +409,7 @@ def _is_valid_telemetry_payload(data):
     return True
 
 
-@app.route('/')
+@app.route("/")
 def index():
     return render_template_string(HTML_TEMPLATE)
 
@@ -412,94 +443,288 @@ def generate_mock_stream():
             profile_idx = (profile_idx + 1) % len(SAMPLE_PROFILES)
 
 
-def generate_serial_stream(port, baudrate=115200):
-    import serial
-    from serial import SerialException
+DEFAULT_SUBSCRIBER_QUEUE_SIZE = 16
+DEFAULT_SERIAL_READ_TIMEOUT = 0.5
+DEFAULT_SSE_KEEPALIVE_SECONDS = 1.0
 
-    yield format_sse(
-        {
-            "state": "CONNECTING",
-            "mode": "live",
-            "port": port,
-            "message": f"Opening serial port {port} at {baudrate} baud...",
-            "timestamp": utc_now_iso(),
-        },
-        event="status",
-    )
 
-    try:
-        ser = serial.Serial(port, baudrate, timeout=1.5)
-    except (SerialException, OSError) as exc:
-        yield format_sse(
-            {
-                "state": "DISCONNECTED",
-                "mode": "live",
-                "port": port,
-                "message": f"Failed to open serial port {port}: {exc}",
-                "recovery": "Verify the ESP32 is connected via USB, confirm the port path, and ensure no other serial monitor is holding the port.",
-                "timestamp": utc_now_iso(),
-            },
-            event="error",
-        )
-        return
-
-    try:
-        yield format_sse(
-            {
-                "state": "CONNECTED",
-                "mode": "live",
-                "port": port,
-                "message": f"Connected to {port}. Waiting for ESP32 JSON telemetry...",
-                "timestamp": utc_now_iso(),
-            },
-            event="status",
-        )
-        while True:
+def _enqueue_latest(sub_queue, item):
+    """Enqueue item without blocking; evict the oldest entry if the queue is full."""
+    while True:
+        try:
+            sub_queue.put_nowait(item)
+            return
+        except queue.Full:
             try:
-                raw_line = ser.readline()
+                sub_queue.get_nowait()
+            except queue.Empty:
+                pass
+
+
+class SerialBroadcaster:
+    """Owns a single serial.Serial reader thread and fans out SSE frames to bounded client queues."""
+
+    def __init__(
+        self,
+        port,
+        baudrate=115200,
+        read_timeout=DEFAULT_SERIAL_READ_TIMEOUT,
+        queue_maxsize=DEFAULT_SUBSCRIBER_QUEUE_SIZE,
+    ):
+        self.port = port
+        self.baudrate = baudrate
+        self.read_timeout = read_timeout
+        self.queue_maxsize = queue_maxsize
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._subscribers = set()
+        self._started = False
+        self._state = "INIT"
+        self._connecting_frame = None
+        self._connected_frame = None
+        self._error_frame = None
+        self._thread = None
+
+    @property
+    def subscriber_count(self):
+        with self._lock:
+            return len(self._subscribers)
+
+    def is_stopped(self):
+        with self._lock:
+            return self._state == "STOPPED"
+
+    def subscribe(self):
+        """Register a bounded subscriber queue and lazily start the reader thread."""
+        sub_queue = queue.Queue(maxsize=self.queue_maxsize)
+        should_start = False
+        initial_frames = []
+
+        with self._lock:
+            if self._state == "STOPPED":
+                if self._error_frame is not None:
+                    initial_frames.append(self._error_frame)
+                _enqueue_latest(sub_queue, None)
+                return sub_queue, initial_frames
+
+            self._subscribers.add(sub_queue)
+            if not self._started:
+                self._started = True
+                should_start = True
+            elif self._state == "CONNECTED" and self._connected_frame is not None:
+                initial_frames.append(self._connected_frame)
+            elif self._state == "CONNECTING" and self._connecting_frame is not None:
+                initial_frames.append(self._connecting_frame)
+
+        if should_start:
+            self._thread = threading.Thread(
+                target=self._read_loop,
+                name=f"serial-reader-{self.port}",
+                daemon=True,
+            )
+            self._thread.start()
+
+        return sub_queue, initial_frames
+
+    def unsubscribe(self, sub_queue):
+        """Remove a subscriber queue immediately on client disconnect."""
+        with self._lock:
+            self._subscribers.discard(sub_queue)
+
+    def stop(self, timeout=2.0):
+        """Signal the reader thread to stop, wait for serial cleanup, and notify subscribers."""
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        if thread is None:
+            self._finish_subscribers()
+
+    def _broadcast(self, frame):
+        with self._lock:
+            subscribers = list(self._subscribers)
+        for sub_queue in subscribers:
+            _enqueue_latest(sub_queue, frame)
+
+    def _transition_and_broadcast(self, new_state, frame):
+        with self._lock:
+            self._state = new_state
+            if new_state == "CONNECTING":
+                self._connecting_frame = frame
+            elif new_state == "CONNECTED":
+                self._connected_frame = frame
+            elif new_state == "ERROR":
+                self._error_frame = frame
+            subscribers = list(self._subscribers)
+        for sub_queue in subscribers:
+            _enqueue_latest(sub_queue, frame)
+
+    def _finish_subscribers(self):
+        with self._lock:
+            self._state = "STOPPED"
+            subscribers = list(self._subscribers)
+        for sub_queue in subscribers:
+            _enqueue_latest(sub_queue, None)
+
+    def _read_loop(self):
+        import serial
+        from serial import SerialException
+
+        ser = None
+        try:
+            connecting_frame = format_sse(
+                {
+                    "state": "CONNECTING",
+                    "mode": "live",
+                    "port": self.port,
+                    "message": f"Opening serial port {self.port} at {self.baudrate} baud...",
+                    "timestamp": utc_now_iso(),
+                },
+                event="status",
+            )
+            self._transition_and_broadcast("CONNECTING", connecting_frame)
+
+            try:
+                ser = serial.Serial(self.port, self.baudrate, timeout=self.read_timeout)
             except (SerialException, OSError) as exc:
-                yield format_sse(
+                error_frame = format_sse(
                     {
                         "state": "DISCONNECTED",
                         "mode": "live",
-                        "port": port,
-                        "message": f"Serial read error on {port}: {exc}",
-                        "recovery": "Check if the ESP32 USB cable was unplugged and reconnect the device.",
+                        "port": self.port,
+                        "message": f"Failed to open serial port {self.port}: {exc}",
+                        "recovery": "Verify the ESP32 is connected via USB, confirm the port path, and ensure no other serial monitor is holding the port.",
                         "timestamp": utc_now_iso(),
                     },
                     event="error",
                 )
-                break
+                self._transition_and_broadcast("ERROR", error_frame)
+                return
 
-            line = raw_line.decode('utf-8', errors='ignore').strip()
-            if line.startswith('{') and line.endswith('}'):
+            connected_frame = format_sse(
+                {
+                    "state": "CONNECTED",
+                    "mode": "live",
+                    "port": self.port,
+                    "message": f"Connected to {self.port}. Waiting for ESP32 JSON telemetry...",
+                    "timestamp": utc_now_iso(),
+                },
+                event="status",
+            )
+            self._transition_and_broadcast("CONNECTED", connected_frame)
+
+            while not self._stop_event.is_set():
                 try:
-                    data = json.loads(line)
-                except json.JSONDecodeError:
-                    data = None
-                if _is_valid_telemetry_payload(data):
-                    data["mode"] = "live"
-                    data["timestamp"] = utc_now_iso()
-                    yield format_sse(data)
-            time.sleep(0.05)
+                    raw_line = ser.readline()
+                except (SerialException, OSError) as exc:
+                    error_frame = format_sse(
+                        {
+                            "state": "DISCONNECTED",
+                            "mode": "live",
+                            "port": self.port,
+                            "message": f"Serial read error on {self.port}: {exc}",
+                            "recovery": "Check if the ESP32 USB cable was unplugged and reconnect the device.",
+                            "timestamp": utc_now_iso(),
+                        },
+                        event="error",
+                    )
+                    self._transition_and_broadcast("ERROR", error_frame)
+                    break
+
+                if not raw_line:
+                    continue
+
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        data = None
+                    if _is_valid_telemetry_payload(data):
+                        data["mode"] = "live"
+                        data["timestamp"] = utc_now_iso()
+                        self._broadcast(format_sse(data))
+        finally:
+            if ser is not None:
+                try:
+                    ser.close()
+                except Exception:
+                    pass
+            self._finish_subscribers()
+
+
+_broadcaster_lock = threading.Lock()
+_active_broadcaster = None
+
+
+def get_serial_broadcaster(port, baudrate=115200):
+    """Return the shared SerialBroadcaster for (port, baudrate), creating one if needed."""
+    global _active_broadcaster
+    old_broadcaster = None
+    with _broadcaster_lock:
+        if (
+            _active_broadcaster is not None
+            and _active_broadcaster.port == port
+            and _active_broadcaster.baudrate == baudrate
+            and not _active_broadcaster.is_stopped()
+        ):
+            return _active_broadcaster
+        old_broadcaster = _active_broadcaster
+        _active_broadcaster = SerialBroadcaster(port, baudrate=baudrate)
+        broadcaster = _active_broadcaster
+
+    if old_broadcaster is not None and not old_broadcaster.is_stopped():
+        old_broadcaster.stop()
+    return broadcaster
+
+
+def shutdown_serial_broadcaster(timeout=2.0):
+    """Stop and clear the active SerialBroadcaster, closing its serial port cleanly."""
+    global _active_broadcaster
+    with _broadcaster_lock:
+        broadcaster = _active_broadcaster
+        _active_broadcaster = None
+    if broadcaster is not None:
+        broadcaster.stop(timeout=timeout)
+
+
+atexit.register(shutdown_serial_broadcaster)
+
+
+def generate_serial_stream(port, baudrate=115200):
+    broadcaster = get_serial_broadcaster(port, baudrate=baudrate)
+    sub_queue, initial_frames = broadcaster.subscribe()
+    try:
+        for frame in initial_frames:
+            yield frame
+        while True:
+            try:
+                frame = sub_queue.get(timeout=DEFAULT_SSE_KEEPALIVE_SECONDS)
+            except queue.Empty:
+                if broadcaster.is_stopped():
+                    break
+                yield ": keepalive\n\n"
+                continue
+            if frame is None:
+                break
+            yield frame
     finally:
-        try:
-            ser.close()
-        except Exception:
-            pass
+        broadcaster.unsubscribe(sub_queue)
 
 
-@app.route('/stream')
+@app.route("/stream")
 def stream():
     headers = {
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
     }
-    if app.config.get('MOCK_MODE', False):
-        return Response(generate_mock_stream(), mimetype='text/event-stream', headers=headers)
+    if app.config.get("MOCK_MODE", False):
+        return Response(generate_mock_stream(), mimetype="text/event-stream", headers=headers)
 
-    serial_port = app.config.get('SERIAL_PORT')
+    serial_port = app.config.get("SERIAL_PORT")
     if not serial_port:
+
         def missing_port_stream():
             yield format_sse(
                 {
@@ -511,23 +736,26 @@ def stream():
                 },
                 event="error",
             )
-        return Response(missing_port_stream(), mimetype='text/event-stream', headers=headers)
 
-    return Response(generate_serial_stream(serial_port), mimetype='text/event-stream', headers=headers)
+        return Response(missing_port_stream(), mimetype="text/event-stream", headers=headers)
+
+    return Response(
+        generate_serial_stream(serial_port), mimetype="text/event-stream", headers=headers
+    )
 
 
 def build_arg_parser():
     parser = argparse.ArgumentParser(description="AquaCheck Web Telemetry Server")
     mode_group = parser.add_mutually_exclusive_group(required=True)
     mode_group.add_argument(
-        '--port',
+        "--port",
         type=str,
         default=None,
         help="Serial port for live ESP32 telemetry (e.g. /dev/ttyUSB0 or COM3)",
     )
     mode_group.add_argument(
-        '--mock',
-        action='store_true',
+        "--mock",
+        action="store_true",
         default=False,
         help="Run in simulated mock/demo mode (cannot be combined with --port)",
     )
@@ -541,16 +769,16 @@ def parse_args(argv=None):
 
 def configure_app(args):
     if args.port:
-        app.config['MOCK_MODE'] = False
-        app.config['SERIAL_PORT'] = args.port
+        app.config["MOCK_MODE"] = False
+        app.config["SERIAL_PORT"] = args.port
         print(f"[AquaCheck] Starting server with LIVE serial bridge on {args.port}...")
     else:
-        app.config['MOCK_MODE'] = True
-        app.config['SERIAL_PORT'] = None
+        app.config["MOCK_MODE"] = True
+        app.config["SERIAL_PORT"] = None
         print("[AquaCheck] Starting server in MOCK / DEMO mode...")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     cli_args = parse_args()
     configure_app(cli_args)
-    app.run(host='0.0.0.0', port=5000, debug=False)
+    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
