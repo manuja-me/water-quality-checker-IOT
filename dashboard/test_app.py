@@ -97,6 +97,67 @@ class TestInitialTemplate:
         assert "addEventListener('error'" in html
         assert "STALE_TIMEOUT_MS = 5000" in html
 
+    def test_metric_cards_use_plain_language_ranges_and_status_badges(self):
+        client = dashboard_app.app.test_client()
+        html = client.get("/").get_data(as_text=True)
+
+        # Plain-language safe ranges present on all four cards
+        assert "Safe: 6.5 - 8.5 pH" in html
+        assert "Safe: &lt;= 500 ppm | Permissible: &lt;= 1000 ppm" in html
+        assert "Safe: &lt;= 2.0 NTU | Permissible: &lt;= 5.0 NTU" in html
+        assert "Reference temperature for sensor calibration" in html
+
+        # Hardware jargon removed
+        for jargon in (
+            "Compensated Nernstian slope",
+            "25°C Normalized Conductivity",
+            "Optical TS-300B IR Scattering",
+            "DS18B20 1-Wire Digital Sensor",
+        ):
+            assert jargon not in html
+
+        # Per-metric status badge elements present
+        for badge_id in ("ph-badge", "tds-badge", "turb-badge", "temp-badge"):
+            assert f'id="{badge_id}"' in html
+
+    def test_benchmark_bar_lists_safe_permissible_and_unsafe_limits(self):
+        client = dashboard_app.app.test_client()
+        html = client.get("/").get_data(as_text=True)
+
+        assert "Safe 6.5 - 8.5 | Unsafe &lt; 6.5 or &gt; 8.5" in html
+        assert "Permissible &gt; 500 ppm | Hazardous &gt; 1000 ppm" in html
+        assert "Permissible &gt; 2.0 NTU | Unsafe &gt; 5.0 NTU" in html
+
+
+class TestThresholdsAndMockProfiles:
+    def test_thresholds_match_firmware_evaluate_water_safety(self):
+        thresholds = dashboard_app.SLS614_THRESHOLDS
+        assert thresholds["ph"] == {"safe_min": 6.5, "safe_max": 8.5}
+        assert thresholds["tds"] == {"safe_max": 500.0, "permissible_max": 1000.0}
+        assert thresholds["turb"] == {"safe_max": 2.0, "permissible_max": 5.0}
+
+    def test_mock_profiles_cover_all_five_firmware_verdicts(self):
+        expected = {"SAFE", "PERMISSIBLE", "UNSAFE_TURBIDITY", "UNSAFE_PH", "HAZARDOUS_TDS"}
+        actual = {profile["status"] for profile in dashboard_app.SAMPLE_PROFILES}
+        assert actual == expected
+
+    def test_mock_stream_cycles_through_all_five_verdicts(self):
+        seen_statuses = set()
+        total_steps = len(dashboard_app.SAMPLE_PROFILES) * 8
+        with patch("app.time.sleep", return_value=None):
+            gen = dashboard_app.generate_mock_stream()
+            for _ in range(total_steps):
+                _, payload = _parse_sse_chunk(next(gen))
+                seen_statuses.add(payload["status"])
+
+        assert seen_statuses == {
+            "SAFE",
+            "PERMISSIBLE",
+            "UNSAFE_TURBIDITY",
+            "UNSAFE_PH",
+            "HAZARDOUS_TDS",
+        }
+
 
 class TestDashboardAccessibility:
     def test_semantic_landmarks_and_heading_hierarchy(self):

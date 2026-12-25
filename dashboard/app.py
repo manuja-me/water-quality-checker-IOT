@@ -20,7 +20,20 @@ app = Flask(__name__)
 app.config["MOCK_MODE"] = False
 app.config["SERIAL_PORT"] = None
 
-# Sample Simulation Profiles (for Demo / Mock Mode)
+# Single SLS 614 & WHO threshold configuration synchronized with
+# evaluateWaterSafety() in firmware/aquacheck_esp32/aquacheck_esp32.ino (L380-L395).
+# Firmware cutoffs:
+#   - Hazardous TDS: tds > 1000.0 ppm
+#   - Unsafe Turbidity: ntu > 5.0 NTU
+#   - Unsafe pH: ph < 6.5 or ph > 8.5
+#   - Permissible: tds > 500.0 ppm or ntu > 2.0 NTU
+SLS614_THRESHOLDS = {
+    "ph": {"safe_min": 6.5, "safe_max": 8.5},
+    "tds": {"safe_max": 500.0, "permissible_max": 1000.0},
+    "turb": {"safe_max": 2.0, "permissible_max": 5.0},
+}
+
+# Sample Simulation Profiles (for Demo / Mock Mode) — covers all five firmware verdicts
 SAMPLE_PROFILES = [
     {
         "name": "Vial A: Deionized Water",
@@ -39,7 +52,15 @@ SAMPLE_PROFILES = [
         "status": "SAFE",
     },
     {
-        "name": "Vial C: Muddy Silt Runoff",
+        "name": "Vial C: Hard Borehole Water",
+        "temp": 25.3,
+        "ph": 7.60,
+        "turb": 3.2,
+        "tds": 680,
+        "status": "PERMISSIBLE",
+    },
+    {
+        "name": "Vial D: Muddy Silt Runoff",
         "temp": 24.9,
         "ph": 6.92,
         "turb": 46.8,
@@ -47,7 +68,15 @@ SAMPLE_PROFILES = [
         "status": "UNSAFE_TURBIDITY",
     },
     {
-        "name": "Vial D: High-Saline Well",
+        "name": "Vial E: Acidic Rainwater Runoff",
+        "temp": 24.6,
+        "ph": 5.45,
+        "turb": 0.8,
+        "tds": 85,
+        "status": "UNSAFE_PH",
+    },
+    {
+        "name": "Vial F: High-Saline Well",
         "temp": 25.5,
         "ph": 8.35,
         "turb": 1.8,
@@ -100,19 +129,30 @@ HTML_TEMPLATE = """
         .sample-banner { display: none; background: rgba(245, 158, 11, 0.14); border: 1px solid var(--amber-warn); color: #FDE68A; border-radius: 10px; padding: 10px 16px; margin-bottom: 18px; font-size: 13px; font-weight: 600; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
         .sample-banner.visible { display: flex; }
         .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 18px; margin-bottom: 24px; }
-        .card { background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 12px; padding: 20px; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.2); }
-        .card-title { font-size: 13px; font-weight: 400; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.7px; margin-bottom: 8px; }
+        .card { background: var(--card-bg); border: 2px solid var(--border-color); border-radius: 12px; padding: 20px; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.2); transition: border-color 0.25s ease; }
+        .card-safe { border-color: var(--safe-green); }
+        .card-permissible { border-color: var(--warn-yellow); }
+        .card-unsafe { border-color: var(--danger-red); }
+        .card-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
+        .card-title { font-size: 13px; font-weight: 400; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.7px; }
+        .metric-badge { padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: 0.3px; border: 1px solid transparent; white-space: nowrap; }
+        .metric-badge-neutral { background: rgba(100, 116, 139, 0.2); color: #CBD5E1; border-color: #475569; }
+        .metric-badge-safe { background: rgba(34, 197, 94, 0.16); color: #86EFAC; border-color: var(--safe-green); }
+        .metric-badge-permissible { background: rgba(234, 179, 8, 0.18); color: #FDE047; border-color: var(--warn-yellow); }
+        .metric-badge-unsafe { background: rgba(239, 68, 68, 0.18); color: #FCA5A5; border-color: var(--danger-red); }
         .card-value { font-size: 36px; font-weight: 700; color: var(--text-main); margin-bottom: 4px; }
         .card-unit { font-size: 14px; font-weight: 500; color: var(--accent-teal); }
-        .card-subtext { font-size: 11px; color: var(--text-muted); margin-top: 8px; }
+        .card-subtext { font-size: 12px; color: var(--text-muted); margin-top: 8px; line-height: 1.4; }
         .status-box { background: var(--card-bg); border: 2px solid var(--neutral-slate); border-radius: 12px; padding: 24px; text-align: center; margin-bottom: 24px; transition: border-color 0.25s ease, background-color 0.25s ease; }
         .status-title { font-size: 14px; font-weight: 400; color: var(--text-muted); text-transform: uppercase; margin-bottom: 6px; }
         .status-badge { font-size: 26px; font-weight: 800; color: #CBD5E1; letter-spacing: 0.8px; }
         .status-detail { font-size: 13px; color: var(--text-muted); margin-top: 10px; line-height: 1.45; }
-        .status-benchmarks { display: flex; justify-content: space-around; flex-wrap: wrap; gap: 8px; margin-top: 14px; font-size: 12px; color: var(--text-muted); border-top: 1px solid var(--border-color); padding-top: 12px; }
+        .status-benchmarks { display: flex; justify-content: space-around; flex-wrap: wrap; gap: 10px 18px; margin-top: 14px; font-size: 12px; color: var(--text-muted); border-top: 1px solid var(--border-color); padding-top: 12px; }
+        .benchmark-item { display: inline-flex; gap: 6px; align-items: baseline; }
+        .benchmark-label { color: var(--text-main); font-weight: 700; }
         .footer { font-size: 11px; color: var(--text-muted); text-align: center; margin-top: 36px; }
         @media (prefers-reduced-motion: reduce) {
-            .status-box, .stream-toggle { transition: none; }
+            .card, .status-box, .stream-toggle { transition: none; }
         }
     </style>
 </head>
@@ -144,33 +184,45 @@ HTML_TEMPLATE = """
             <h2 class="status-title">Sri Lanka Standard SLS 614 &amp; WHO Classification</h2>
             <div class="status-badge" id="status-val">WAITING FOR TELEMETRY...</div>
             <div class="status-detail" id="status-detail">Connecting to telemetry stream. No safety verdict is shown until verified sensor data arrives.</div>
-            <div class="status-benchmarks">
-                <span>pH Limit: 6.5 - 8.5</span>
-                <span>TDS Limit: &lt; 500 ppm</span>
-                <span>Turbidity Limit: &lt; 5.0 NTU</span>
+            <div class="status-benchmarks" id="status-benchmarks">
+                <span class="benchmark-item"><span class="benchmark-label">pH:</span> Safe 6.5 - 8.5 | Unsafe &lt; 6.5 or &gt; 8.5</span>
+                <span class="benchmark-item"><span class="benchmark-label">TDS:</span> Safe &lt;= 500 ppm | Permissible &gt; 500 ppm | Hazardous &gt; 1000 ppm</span>
+                <span class="benchmark-item"><span class="benchmark-label">Turbidity:</span> Safe &lt;= 2.0 NTU | Permissible &gt; 2.0 NTU | Unsafe &gt; 5.0 NTU</span>
             </div>
         </div>
 
         <div class="grid">
-            <div class="card">
-                <h2 class="card-title">Acidity / Alkalinity</h2>
+            <div class="card" id="ph-card" data-status="waiting">
+                <div class="card-header">
+                    <h2 class="card-title">Acidity / Alkalinity</h2>
+                    <span class="metric-badge metric-badge-neutral" id="ph-badge">Waiting</span>
+                </div>
                 <div class="card-value"><span id="ph-val">--</span> <span class="card-unit">pH</span></div>
-                <div class="card-subtext">Compensated Nernstian slope (±0.1)</div>
+                <div class="card-subtext">Safe: 6.5 - 8.5 pH</div>
             </div>
-            <div class="card">
-                <h2 class="card-title">Total Dissolved Solids</h2>
+            <div class="card" id="tds-card" data-status="waiting">
+                <div class="card-header">
+                    <h2 class="card-title">Total Dissolved Solids</h2>
+                    <span class="metric-badge metric-badge-neutral" id="tds-badge">Waiting</span>
+                </div>
                 <div class="card-value"><span id="tds-val">--</span> <span class="card-unit">ppm</span></div>
-                <div class="card-subtext">25°C Normalized Conductivity</div>
+                <div class="card-subtext">Safe: &lt;= 500 ppm | Permissible: &lt;= 1000 ppm</div>
             </div>
-            <div class="card">
-                <h2 class="card-title">Water Turbidity (Clarity)</h2>
+            <div class="card" id="turb-card" data-status="waiting">
+                <div class="card-header">
+                    <h2 class="card-title">Water Turbidity (Clarity)</h2>
+                    <span class="metric-badge metric-badge-neutral" id="turb-badge">Waiting</span>
+                </div>
                 <div class="card-value"><span id="turb-val">--</span> <span class="card-unit">NTU</span></div>
-                <div class="card-subtext">Optical TS-300B IR Scattering</div>
+                <div class="card-subtext">Safe: &lt;= 2.0 NTU | Permissible: &lt;= 5.0 NTU</div>
             </div>
-            <div class="card">
-                <h2 class="card-title">Sample Liquid Temperature</h2>
+            <div class="card" id="temp-card" data-status="reference">
+                <div class="card-header">
+                    <h2 class="card-title">Sample Liquid Temperature</h2>
+                    <span class="metric-badge metric-badge-neutral" id="temp-badge">Reference</span>
+                </div>
                 <div class="card-value"><span id="temp-val">--</span> <span class="card-unit">°C</span></div>
-                <div class="card-subtext">DS18B20 1-Wire Digital Sensor</div>
+                <div class="card-subtext">Reference temperature for sensor calibration</div>
             </div>
         </div>
     </main>
@@ -181,6 +233,8 @@ HTML_TEMPLATE = """
 
     <script>
         const STALE_TIMEOUT_MS = 5000;
+        // Synchronized with evaluateWaterSafety() in firmware/aquacheck_esp32/aquacheck_esp32.ino (L380-L395)
+        const THRESHOLDS = {{ thresholds | tojson }};
         const ALERT_STATUSES = new Set(['UNSAFE_PH', 'UNSAFE_TURBIDITY', 'HAZARDOUS_TDS']);
         const connBadge = document.getElementById('conn-badge');
         const streamToggle = document.getElementById('stream-toggle');
@@ -190,6 +244,11 @@ HTML_TEMPLATE = """
         const statusCard = document.getElementById('status-card');
         const statusVal = document.getElementById('status-val');
         const statusDetail = document.getElementById('status-detail');
+        const metricElements = {
+            ph: { card: document.getElementById('ph-card'), badge: document.getElementById('ph-badge') },
+            tds: { card: document.getElementById('tds-card'), badge: document.getElementById('tds-badge') },
+            turb: { card: document.getElementById('turb-card'), badge: document.getElementById('turb-badge') }
+        };
         const statusLiveRegion = document.getElementById('status-live-region');
         const alertLiveRegion = document.getElementById('alert-live-region');
 
@@ -269,6 +328,45 @@ HTML_TEMPLATE = """
             }, STALE_TIMEOUT_MS);
         }
 
+        const VERDICT_MAP = {
+            'SAFE': {
+                label: 'SAFE (POTABLE WATER)',
+                textColor: '#22C55E',
+                borderColor: '#22C55E',
+                detail: 'All parameters within SLS 614 & WHO drinking water limits.'
+            },
+            'PERMISSIBLE': {
+                label: 'PERMISSIBLE (SLS 614 MARGINAL)',
+                textColor: '#EAB308',
+                borderColor: '#EAB308',
+                detail: 'Readings are marginal under SLS 614 guidelines; monitor closely.'
+            },
+            'UNSAFE_PH': {
+                label: 'UNSAFE - ABNORMAL pH (OUTSIDE 6.5 - 8.5)',
+                textColor: '#EF4444',
+                borderColor: '#EF4444',
+                detail: 'pH is outside the safe potable range (6.5 - 8.5).'
+            },
+            'UNSAFE_TURBIDITY': {
+                label: 'UNSAFE - HIGH TURBIDITY (>5.0 NTU)',
+                textColor: '#EF4444',
+                borderColor: '#EF4444',
+                detail: 'Suspended solids exceed the 5.0 NTU drinking water limit.'
+            },
+            'HAZARDOUS_TDS': {
+                label: 'HAZARDOUS - MINERAL OVERLOAD (>1000 PPM)',
+                textColor: '#EF4444',
+                borderColor: '#EF4444',
+                detail: 'Total dissolved solids exceed the 1000 ppm hazardous threshold.'
+            }
+        };
+
+        const METRIC_STYLES = {
+            safe: { label: 'Safe', cardClass: 'card-safe', badgeClass: 'metric-badge-safe' },
+            permissible: { label: 'Permissible', cardClass: 'card-permissible', badgeClass: 'metric-badge-permissible' },
+            unsafe: { label: 'Unsafe', cardClass: 'card-unsafe', badgeClass: 'metric-badge-unsafe' }
+        };
+
         function announceVerdictTransition(status, verdict, isMock) {
             if (status === lastStatus) {
                 return;
@@ -285,44 +383,62 @@ HTML_TEMPLATE = """
             }
         }
 
-        function applyVerdict(status, isMock) {
-            const verdictMap = {
-                'SAFE': {
-                    label: 'SAFE (POTABLE WATER)',
-                    color: '#22C55E',
-                    detail: 'All parameters within SLS 614 & WHO drinking water limits.'
-                },
-                'PERMISSIBLE': {
-                    label: 'PERMISSIBLE (SLS 614 MARGINAL)',
-                    color: '#EAB308',
-                    detail: 'Readings are marginal under SLS 614 guidelines; monitor closely.'
-                },
-                'UNSAFE_PH': {
-                    label: 'UNSAFE - ABNORMAL pH (OUTSIDE 6.5 - 8.5)',
-                    color: '#EF4444',
-                    detail: 'pH is outside the safe potable range (6.5 - 8.5).'
-                },
-                'UNSAFE_TURBIDITY': {
-                    label: 'UNSAFE - HIGH TURBIDITY (>5 NTU)',
-                    color: '#EF4444',
-                    detail: 'Suspended solids exceed the 5.0 NTU drinking water limit.'
-                },
-                'HAZARDOUS_TDS': {
-                    label: 'HAZARDOUS - MINERAL OVERLOAD (>1000 PPM)',
-                    color: '#EF4444',
-                    detail: 'Total dissolved solids exceed the 1000 ppm hazardous threshold.'
+        function evaluateMetricState(metric, value) {
+            if (metric === 'ph') {
+                if (value < THRESHOLDS.ph.safe_min || value > THRESHOLDS.ph.safe_max) {
+                    return 'unsafe';
                 }
+                return 'safe';
+            }
+            if (metric === 'tds') {
+                if (value > THRESHOLDS.tds.permissible_max) {
+                    return 'unsafe';
+                }
+                if (value > THRESHOLDS.tds.safe_max) {
+                    return 'permissible';
+                }
+                return 'safe';
+            }
+            if (metric === 'turb') {
+                if (value > THRESHOLDS.turb.permissible_max) {
+                    return 'unsafe';
+                }
+                if (value > THRESHOLDS.turb.safe_max) {
+                    return 'permissible';
+                }
+                return 'safe';
+            }
+            return 'safe';
+        }
+
+        function updateMetricCards(data) {
+            ['ph', 'tds', 'turb'].forEach((metric) => {
+                const state = evaluateMetricState(metric, data[metric]);
+                const style = METRIC_STYLES[state];
+                const refs = metricElements[metric];
+                refs.card.dataset.status = state;
+                refs.card.className = 'card ' + style.cardClass;
+                refs.badge.className = 'metric-badge ' + style.badgeClass;
+                refs.badge.textContent = style.label;
+            });
+        }
+
+        function applyVerdict(status, isMock) {
+            const hasKnownStatus = typeof status === 'string' && Object.prototype.hasOwnProperty.call(VERDICT_MAP, status);
+            const rawStatus = (status === null || status === undefined || String(status).trim() === '')
+                ? 'NONE'
+                : String(status);
+            const verdict = hasKnownStatus ? VERDICT_MAP[status] : {
+                label: 'UNKNOWN STATUS (' + rawStatus + ')',
+                textColor: '#CBD5E1',
+                borderColor: '#94A3B8',
+                detail: 'Received an unrecognized water safety classification ("' + rawStatus + '") from telemetry. Inspect individual metric cards below.'
             };
 
-            const verdict = verdictMap[status] || {
-                label: 'UNKNOWN STATUS (' + String(status || 'NONE') + ')',
-                color: '#F59E0B',
-                detail: 'Received an unrecognized water safety classification from telemetry.'
-            };
-
+            statusCard.dataset.verdict = hasKnownStatus ? status : 'UNKNOWN';
             statusVal.textContent = verdict.label;
-            statusVal.style.color = verdict.color;
-            statusCard.style.borderColor = verdict.color;
+            statusVal.style.color = verdict.textColor;
+            statusCard.style.borderColor = verdict.borderColor;
             statusDetail.textContent = isMock
                 ? '[SIMULATED] ' + verdict.detail
                 : verdict.detail;
@@ -450,6 +566,7 @@ HTML_TEMPLATE = """
                     sampleBanner.classList.remove('visible');
                 }
 
+                updateMetricCards(data);
                 applyVerdict(data.status, isMock);
                 armStaleWatchdog('Telemetry stream stalled for more than 5 seconds. Check ESP32 connection or restart the server.');
             };
@@ -501,7 +618,7 @@ def _is_valid_telemetry_payload(data):
 
 @app.route("/")
 def index():
-    return render_template_string(HTML_TEMPLATE)
+    return render_template_string(HTML_TEMPLATE, thresholds=SLS614_THRESHOLDS)
 
 
 def generate_mock_stream():
