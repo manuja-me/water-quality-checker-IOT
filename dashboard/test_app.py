@@ -6,10 +6,9 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import app as dashboard_app
 import pytest
 import serial
-
-import app as dashboard_app
 
 
 def _parse_sse_chunk(chunk):
@@ -91,6 +90,60 @@ class TestInitialTemplate:
         assert "STALE_TIMEOUT_MS = 5000" in html
 
 
+class TestDashboardAccessibility:
+    def test_semantic_landmarks_and_heading_hierarchy(self):
+        client = dashboard_app.app.test_client()
+        html = client.get("/").get_data(as_text=True)
+
+        assert '<header class="header">' in html
+        assert "</header>" in html
+        assert "<main>" in html
+        assert "</main>" in html
+        assert '<footer class="footer">' in html
+        assert "</footer>" in html
+        assert '<h1 class="logo">AQUACHECK</h1>' in html
+        assert (
+            '<h2 class="status-title">Sri Lanka Standard SLS 614 &amp; WHO Classification</h2>'
+            in html
+        )
+        assert html.count('<h2 class="card-title">') == 4
+
+    def test_aria_live_regions_and_transition_gating(self):
+        client = dashboard_app.app.test_client()
+        html = client.get("/").get_data(as_text=True)
+
+        assert 'role="status" aria-atomic="true" id="conn-badge"' in html
+        assert 'id="status-live-region" class="sr-only" role="status" aria-atomic="true"' in html
+        assert 'id="alert-live-region" class="sr-only" role="alert" aria-atomic="true"' in html
+        assert "let lastStatus = null;" in html
+        assert "if (status === lastStatus)" in html
+        assert "UNSAFE_TURBIDITY" in html
+        assert "HAZARDOUS_TDS" in html
+
+    def test_contrast_focus_visible_and_reduced_motion_rules(self):
+        client = dashboard_app.app.test_client()
+        html = client.get("/").get_data(as_text=True)
+
+        assert "--accent-teal: #2DD4BF;" in html
+        assert "#0D9488" not in html
+        assert ":focus-visible" in html
+        assert "2px solid var(--accent-blue)" in html
+        assert "@media (prefers-reduced-motion: reduce)" in html
+
+    def test_stream_pause_control_and_guards(self):
+        client = dashboard_app.app.test_client()
+        html = client.get("/").get_data(as_text=True)
+
+        assert (
+            '<button type="button" id="stream-toggle" class="stream-toggle" '
+            'aria-pressed="false">Pause live stream</button>'
+        ) in html
+        assert "Resume live stream" in html
+        assert "STREAM PAUSED" in html
+        assert "let isPaused = false;" in html
+        assert "if (isPaused || evtSource !== currentSource)" in html
+
+
 class TestMockStream:
     def test_mock_stream_includes_mode_timestamp_and_sample_name(self):
         gen = dashboard_app.generate_mock_stream()
@@ -108,7 +161,9 @@ class TestMockStream:
 
 class TestSerialStream:
     def test_missing_serial_port_emits_status_then_error(self):
-        with patch("serial.Serial", side_effect=serial.SerialException("No such file or directory")):
+        with patch(
+            "serial.Serial", side_effect=serial.SerialException("No such file or directory")
+        ):
             frames = list(dashboard_app.generate_serial_stream("/dev/nonexistent_tty"))
 
         assert len(frames) == 2
@@ -133,7 +188,10 @@ class TestSerialStream:
             OSError("Device disconnected"),
         ]
 
-        with patch("serial.Serial", return_value=fake_ser), patch("app.time.sleep", return_value=None):
+        with (
+            patch("serial.Serial", return_value=fake_ser),
+            patch("app.time.sleep", return_value=None),
+        ):
             frames = list(dashboard_app.generate_serial_stream("/dev/ttyUSB0"))
 
         assert len(frames) == 4

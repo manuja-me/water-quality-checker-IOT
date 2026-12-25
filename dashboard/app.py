@@ -14,15 +14,43 @@ from datetime import datetime, timezone
 from flask import Flask, Response, render_template_string
 
 app = Flask(__name__)
-app.config['MOCK_MODE'] = False
-app.config['SERIAL_PORT'] = None
+app.config["MOCK_MODE"] = False
+app.config["SERIAL_PORT"] = None
 
 # Sample Simulation Profiles (for Demo / Mock Mode)
 SAMPLE_PROFILES = [
-    {"name": "Vial A: Deionized Water", "temp": 24.8, "ph": 7.05, "turb": 0.2, "tds": 15, "status": "SAFE"},
-    {"name": "Vial B: Municipal Tap Water", "temp": 25.1, "ph": 7.34, "turb": 1.4, "tds": 195, "status": "SAFE"},
-    {"name": "Vial C: Muddy Silt Runoff", "temp": 24.9, "ph": 6.92, "turb": 46.8, "tds": 320, "status": "UNSAFE_TURBIDITY"},
-    {"name": "Vial D: High-Saline Well", "temp": 25.5, "ph": 8.35, "turb": 1.8, "tds": 1380, "status": "HAZARDOUS_TDS"},
+    {
+        "name": "Vial A: Deionized Water",
+        "temp": 24.8,
+        "ph": 7.05,
+        "turb": 0.2,
+        "tds": 15,
+        "status": "SAFE",
+    },
+    {
+        "name": "Vial B: Municipal Tap Water",
+        "temp": 25.1,
+        "ph": 7.34,
+        "turb": 1.4,
+        "tds": 195,
+        "status": "SAFE",
+    },
+    {
+        "name": "Vial C: Muddy Silt Runoff",
+        "temp": 24.9,
+        "ph": 6.92,
+        "turb": 46.8,
+        "tds": 320,
+        "status": "UNSAFE_TURBIDITY",
+    },
+    {
+        "name": "Vial D: High-Saline Well",
+        "temp": 25.5,
+        "ph": 8.35,
+        "turb": 1.8,
+        "tds": 1380,
+        "status": "HAZARDOUS_TDS",
+    },
 ]
 
 HTML_TEMPLATE = """
@@ -36,7 +64,7 @@ HTML_TEMPLATE = """
         :root {
             --bg-color: #0F172A;
             --card-bg: #1E293B;
-            --accent-teal: #0D9488;
+            --accent-teal: #2DD4BF;
             --accent-blue: #38BDF8;
             --text-main: #F8FAFC;
             --text-muted: #94A3B8;
@@ -49,101 +77,126 @@ HTML_TEMPLATE = """
         }
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
         body { background: var(--bg-color); color: var(--text-main); padding: 24px; min-height: 100vh; }
+        :focus-visible { outline: 2px solid var(--accent-blue); outline-offset: 2px; }
+        .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
         .header { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; border-bottom: 1px solid var(--border-color); padding-bottom: 16px; margin-bottom: 20px; }
         .logo { font-size: 24px; font-weight: 800; color: var(--accent-blue); letter-spacing: 0.5px; }
         .header-meta { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+        .header-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
         .badge { padding: 5px 14px; border-radius: 999px; font-size: 12px; font-weight: 700; letter-spacing: 0.4px; border: 1px solid transparent; }
         .badge-connecting { background: #1E293B; color: #CBD5E1; border-color: #475569; }
         .badge-live { background: #064E3B; color: #6EE7B7; border-color: #10B981; }
         .badge-mock { background: #78350F; color: #FDE68A; border-color: #F59E0B; }
         .badge-stale { background: #7C2D12; color: #FDBA74; border-color: #F97316; }
         .badge-disconnected { background: #7F1D1D; color: #FCA5A5; border-color: #EF4444; }
+        .badge-paused { background: #334155; color: #F1F5F9; border-color: #64748B; }
+        .stream-toggle { background: #1E293B; color: #F8FAFC; border: 1px solid #64748B; border-radius: 8px; padding: 6px 14px; font-size: 12px; font-weight: 600; cursor: pointer; transition: background-color 0.2s ease, border-color 0.2s ease; }
+        .stream-toggle:hover { background: #334155; border-color: var(--accent-blue); }
+        .stream-toggle[aria-pressed="true"] { background: #0C4A6E; color: #E0F2FE; border-color: var(--accent-blue); }
         .last-updated { font-size: 12px; color: var(--text-muted); }
         .sample-banner { display: none; background: rgba(245, 158, 11, 0.14); border: 1px solid var(--amber-warn); color: #FDE68A; border-radius: 10px; padding: 10px 16px; margin-bottom: 18px; font-size: 13px; font-weight: 600; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
         .sample-banner.visible { display: flex; }
         .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 18px; margin-bottom: 24px; }
         .card { background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 12px; padding: 20px; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.2); }
-        .card-title { font-size: 13px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.7px; margin-bottom: 8px; }
+        .card-title { font-size: 13px; font-weight: 400; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.7px; margin-bottom: 8px; }
         .card-value { font-size: 36px; font-weight: 700; color: var(--text-main); margin-bottom: 4px; }
         .card-unit { font-size: 14px; font-weight: 500; color: var(--accent-teal); }
         .card-subtext { font-size: 11px; color: var(--text-muted); margin-top: 8px; }
         .status-box { background: var(--card-bg); border: 2px solid var(--neutral-slate); border-radius: 12px; padding: 24px; text-align: center; margin-bottom: 24px; transition: border-color 0.25s ease, background-color 0.25s ease; }
-        .status-title { font-size: 14px; color: var(--text-muted); text-transform: uppercase; margin-bottom: 6px; }
+        .status-title { font-size: 14px; font-weight: 400; color: var(--text-muted); text-transform: uppercase; margin-bottom: 6px; }
         .status-badge { font-size: 26px; font-weight: 800; color: #CBD5E1; letter-spacing: 0.8px; }
         .status-detail { font-size: 13px; color: var(--text-muted); margin-top: 10px; line-height: 1.45; }
         .status-benchmarks { display: flex; justify-content: space-around; flex-wrap: wrap; gap: 8px; margin-top: 14px; font-size: 12px; color: var(--text-muted); border-top: 1px solid var(--border-color); padding-top: 12px; }
         .footer { font-size: 11px; color: var(--text-muted); text-align: center; margin-top: 36px; }
+        @media (prefers-reduced-motion: reduce) {
+            .status-box, .stream-toggle { transition: none; }
+        }
     </style>
 </head>
 <body>
-    <div class="header">
+    <header class="header">
         <div>
-            <div class="logo">AQUACHECK</div>
+            <h1 class="logo">AQUACHECK</h1>
             <div style="font-size: 12px; color: var(--text-muted);">Portable Multi-Parameter Water Quality Monitor (ESP32)</div>
         </div>
         <div class="header-meta">
-            <div class="badge badge-connecting" id="conn-badge" data-state="CONNECTING">CONNECTING...</div>
+            <div class="header-controls">
+                <button type="button" id="stream-toggle" class="stream-toggle" aria-pressed="false">Pause live stream</button>
+                <div class="badge badge-connecting" role="status" aria-atomic="true" id="conn-badge" data-state="CONNECTING">CONNECTING...</div>
+            </div>
             <div class="last-updated" id="last-updated">Last updated: --</div>
         </div>
-    </div>
+    </header>
 
-    <div class="sample-banner" id="sample-banner" role="status">
-        <span>SIMULATED DEMO DATA — NOT LIVE WATER TELEMETRY</span>
-        <span id="sample-name">Active Vial: --</span>
-    </div>
+    <main>
+        <div id="status-live-region" class="sr-only" role="status" aria-atomic="true"></div>
+        <div id="alert-live-region" class="sr-only" role="alert" aria-atomic="true"></div>
 
-    <div class="status-box" id="status-card" data-state="CONNECTING">
-        <div class="status-title">Sri Lanka Standard SLS 614 &amp; WHO Classification</div>
-        <div class="status-badge" id="status-val">WAITING FOR TELEMETRY...</div>
-        <div class="status-detail" id="status-detail">Connecting to telemetry stream. No safety verdict is shown until verified sensor data arrives.</div>
-        <div class="status-benchmarks">
-            <span>pH Limit: 6.5 - 8.5</span>
-            <span>TDS Limit: &lt; 500 ppm</span>
-            <span>Turbidity Limit: &lt; 5.0 NTU</span>
+        <div class="sample-banner" id="sample-banner" role="status">
+            <span>SIMULATED DEMO DATA — NOT LIVE WATER TELEMETRY</span>
+            <span id="sample-name">Active Vial: --</span>
         </div>
-    </div>
 
-    <div class="grid">
-        <div class="card">
-            <div class="card-title">Acidity / Alkalinity</div>
-            <div class="card-value"><span id="ph-val">--</span> <span class="card-unit">pH</span></div>
-            <div class="card-subtext">Compensated Nernstian slope (±0.1)</div>
+        <div class="status-box" id="status-card" data-state="CONNECTING">
+            <h2 class="status-title">Sri Lanka Standard SLS 614 &amp; WHO Classification</h2>
+            <div class="status-badge" id="status-val">WAITING FOR TELEMETRY...</div>
+            <div class="status-detail" id="status-detail">Connecting to telemetry stream. No safety verdict is shown until verified sensor data arrives.</div>
+            <div class="status-benchmarks">
+                <span>pH Limit: 6.5 - 8.5</span>
+                <span>TDS Limit: &lt; 500 ppm</span>
+                <span>Turbidity Limit: &lt; 5.0 NTU</span>
+            </div>
         </div>
-        <div class="card">
-            <div class="card-title">Total Dissolved Solids</div>
-            <div class="card-value"><span id="tds-val">--</span> <span class="card-unit">ppm</span></div>
-            <div class="card-subtext">25°C Normalized Conductivity</div>
-        </div>
-        <div class="card">
-            <div class="card-title">Water Turbidity (Clarity)</div>
-            <div class="card-value"><span id="turb-val">--</span> <span class="card-unit">NTU</span></div>
-            <div class="card-subtext">Optical TS-300B IR Scattering</div>
-        </div>
-        <div class="card">
-            <div class="card-title">Sample Liquid Temperature</div>
-            <div class="card-value"><span id="temp-val">--</span> <span class="card-unit">°C</span></div>
-            <div class="card-subtext">DS18B20 1-Wire Digital Sensor</div>
-        </div>
-    </div>
 
-    <div class="footer">
+        <div class="grid">
+            <div class="card">
+                <h2 class="card-title">Acidity / Alkalinity</h2>
+                <div class="card-value"><span id="ph-val">--</span> <span class="card-unit">pH</span></div>
+                <div class="card-subtext">Compensated Nernstian slope (±0.1)</div>
+            </div>
+            <div class="card">
+                <h2 class="card-title">Total Dissolved Solids</h2>
+                <div class="card-value"><span id="tds-val">--</span> <span class="card-unit">ppm</span></div>
+                <div class="card-subtext">25°C Normalized Conductivity</div>
+            </div>
+            <div class="card">
+                <h2 class="card-title">Water Turbidity (Clarity)</h2>
+                <div class="card-value"><span id="turb-val">--</span> <span class="card-unit">NTU</span></div>
+                <div class="card-subtext">Optical TS-300B IR Scattering</div>
+            </div>
+            <div class="card">
+                <h2 class="card-title">Sample Liquid Temperature</h2>
+                <div class="card-value"><span id="temp-val">--</span> <span class="card-unit">°C</span></div>
+                <div class="card-subtext">DS18B20 1-Wire Digital Sensor</div>
+            </div>
+        </div>
+    </main>
+
+    <footer class="footer">
         AquaCheck Embedded Systems Mini-Project | Technical Diagnostics Telemetry Engine
-    </div>
+    </footer>
 
     <script>
         const STALE_TIMEOUT_MS = 5000;
+        const ALERT_STATUSES = new Set(['UNSAFE_PH', 'UNSAFE_TURBIDITY', 'HAZARDOUS_TDS']);
         const connBadge = document.getElementById('conn-badge');
+        const streamToggle = document.getElementById('stream-toggle');
         const lastUpdatedEl = document.getElementById('last-updated');
         const sampleBanner = document.getElementById('sample-banner');
         const sampleNameEl = document.getElementById('sample-name');
         const statusCard = document.getElementById('status-card');
         const statusVal = document.getElementById('status-val');
         const statusDetail = document.getElementById('status-detail');
+        const statusLiveRegion = document.getElementById('status-live-region');
+        const alertLiveRegion = document.getElementById('alert-live-region');
 
+        let evtSource = null;
         let connState = 'CONNECTING';
         let staleTimer = null;
         let lastUpdatedLabel = null;
         let activeServerError = null;
+        let lastStatus = null;
+        let isPaused = false;
 
         function clearStaleTimer() {
             if (staleTimer !== null) {
@@ -164,7 +217,9 @@ HTML_TEMPLATE = """
             connState = state;
             connBadge.dataset.state = state;
             connBadge.className = 'badge ' + cssClass;
-            connBadge.textContent = text;
+            if (connBadge.textContent !== text) {
+                connBadge.textContent = text;
+            }
             statusCard.dataset.state = state;
         }
 
@@ -201,11 +256,30 @@ HTML_TEMPLATE = """
 
         function armStaleWatchdog(detailOnTimeout) {
             clearStaleTimer();
+            if (isPaused) {
+                return;
+            }
             staleTimer = setTimeout(() => {
-                if (connState !== 'DISCONNECTED') {
+                if (!isPaused && connState !== 'DISCONNECTED') {
                     setStaleState(detailOnTimeout);
                 }
             }, STALE_TIMEOUT_MS);
+        }
+
+        function announceVerdictTransition(status, verdict, isMock) {
+            if (status === lastStatus) {
+                return;
+            }
+            lastStatus = status;
+            const prefix = isMock ? 'Simulated water quality' : 'Water quality';
+            const message = `${prefix}: ${verdict.label}. ${verdict.detail}`;
+            if (ALERT_STATUSES.has(status)) {
+                statusLiveRegion.textContent = '';
+                alertLiveRegion.textContent = message;
+            } else {
+                alertLiveRegion.textContent = '';
+                statusLiveRegion.textContent = message;
+            }
         }
 
         function applyVerdict(status, isMock) {
@@ -249,108 +323,152 @@ HTML_TEMPLATE = """
             statusDetail.textContent = isMock
                 ? '[SIMULATED] ' + verdict.detail
                 : verdict.detail;
+            announceVerdictTransition(status, verdict, isMock);
         }
 
-        const evtSource = new EventSource('/stream');
-        armStaleWatchdog('No telemetry received within 5 seconds of connecting. Check ESP32 connection and server status.');
-
-        evtSource.onopen = function() {
-            if (!activeServerError && connState !== 'LIVE' && connState !== 'MOCK') {
-                setConnectingState('Telemetry stream connected. Waiting for first sensor reading...');
-                armStaleWatchdog('Stream is open but no valid telemetry arrived within 5 seconds. Verify ESP32 serial output (115200 baud).');
+        function closeStream() {
+            clearStaleTimer();
+            if (evtSource) {
+                evtSource.close();
+                evtSource = null;
             }
-        };
+        }
 
-        evtSource.addEventListener('status', function(event) {
-            if (!event.data) return;
-            try {
-                const payload = JSON.parse(event.data);
-                if (payload.state === 'CONNECTED') {
-                    activeServerError = null;
-                    setConnectingState(payload.message || 'Serial port open. Waiting for ESP32 telemetry...');
-                    armStaleWatchdog('Serial port is open but no valid telemetry arrived within 5 seconds. Check ESP32 power and baud rate (115200).');
-                } else if (payload.state === 'CONNECTING' && !activeServerError && connState !== 'LIVE' && connState !== 'MOCK') {
-                    setConnectingState(payload.message || 'Opening telemetry source...');
-                    armStaleWatchdog('Timed out waiting for telemetry source.');
+        function connectStream() {
+            if (isPaused) {
+                return;
+            }
+            closeStream();
+            const currentSource = new EventSource('/stream');
+            evtSource = currentSource;
+            armStaleWatchdog('No telemetry received within 5 seconds of connecting. Check ESP32 connection and server status.');
+
+            evtSource.onopen = function() {
+                if (isPaused || evtSource !== currentSource) return;
+                if (!activeServerError && connState !== 'LIVE' && connState !== 'MOCK') {
+                    setConnectingState('Telemetry stream connected. Waiting for first sensor reading...');
+                    armStaleWatchdog('Stream is open but no valid telemetry arrived within 5 seconds. Verify ESP32 serial output (115200 baud).');
                 }
-            } catch (err) {
-                // Ignore malformed status event
-            }
-        });
+            };
 
-        evtSource.addEventListener('error', function(event) {
-            if (!event.data) {
-                return;
-            }
-            try {
-                const payload = JSON.parse(event.data);
-                activeServerError = payload;
+            evtSource.addEventListener('status', function(event) {
+                if (isPaused || evtSource !== currentSource || !event.data) return;
+                try {
+                    const payload = JSON.parse(event.data);
+                    if (payload.state === 'CONNECTED') {
+                        activeServerError = null;
+                        setConnectingState(payload.message || 'Serial port open. Waiting for ESP32 telemetry...');
+                        armStaleWatchdog('Serial port is open but no valid telemetry arrived within 5 seconds. Check ESP32 power and baud rate (115200).');
+                    } else if (payload.state === 'CONNECTING' && !activeServerError && connState !== 'LIVE' && connState !== 'MOCK') {
+                        setConnectingState(payload.message || 'Opening telemetry source...');
+                        armStaleWatchdog('Timed out waiting for telemetry source.');
+                    }
+                } catch (err) {
+                    // Ignore malformed status event
+                }
+            });
+
+            evtSource.addEventListener('error', function(event) {
+                if (isPaused || evtSource !== currentSource || !event.data) {
+                    return;
+                }
+                try {
+                    const payload = JSON.parse(event.data);
+                    activeServerError = payload;
+                    setDisconnectedState(
+                        payload.message || 'Serial telemetry error.',
+                        payload.recovery || 'Check the ESP32 USB cable and serial port configuration.'
+                    );
+                } catch (err) {
+                    activeServerError = { message: 'Received an error from the telemetry server.' };
+                    setDisconnectedState(activeServerError.message, 'Check server logs and serial port settings.');
+                }
+            });
+
+            evtSource.onerror = function(event) {
+                if (isPaused || evtSource !== currentSource) {
+                    return;
+                }
+                if (event && event.data) {
+                    return;
+                }
+                if (activeServerError) {
+                    setDisconnectedState(
+                        activeServerError.message,
+                        activeServerError.recovery
+                    );
+                    return;
+                }
                 setDisconnectedState(
-                    payload.message || 'Serial telemetry error.',
-                    payload.recovery || 'Check the ESP32 USB cable and serial port configuration.'
+                    'Lost connection to telemetry server.',
+                    'Verify that dashboard/app.py is running and refresh once restored.'
                 );
-            } catch (err) {
-                activeServerError = { message: 'Received an error from the telemetry server.' };
-                setDisconnectedState(activeServerError.message, 'Check server logs and serial port settings.');
-            }
-        });
+            };
 
-        evtSource.onerror = function(event) {
-            if (event && event.data) {
-                return;
-            }
-            if (activeServerError) {
-                setDisconnectedState(
-                    activeServerError.message,
-                    activeServerError.recovery
-                );
-                return;
-            }
-            setDisconnectedState(
-                'Lost connection to telemetry server.',
-                'Verify that dashboard/app.py is running and refresh once restored.'
-            );
-        };
+            evtSource.onmessage = function(event) {
+                if (isPaused || evtSource !== currentSource) {
+                    return;
+                }
+                let data;
+                try {
+                    data = JSON.parse(event.data);
+                } catch (err) {
+                    return;
+                }
 
-        evtSource.onmessage = function(event) {
-            let data;
-            try {
-                data = JSON.parse(event.data);
-            } catch (err) {
-                return;
-            }
+                if (
+                    typeof data.ph !== 'number' ||
+                    typeof data.tds !== 'number' ||
+                    typeof data.turb !== 'number' ||
+                    typeof data.temp !== 'number'
+                ) {
+                    return;
+                }
 
-            if (
-                typeof data.ph !== 'number' ||
-                typeof data.tds !== 'number' ||
-                typeof data.turb !== 'number' ||
-                typeof data.temp !== 'number'
-            ) {
-                return;
-            }
+                activeServerError = null;
+                document.getElementById('ph-val').textContent = data.ph.toFixed(2);
+                document.getElementById('tds-val').textContent = Math.round(data.tds);
+                document.getElementById('turb-val').textContent = data.turb.toFixed(1);
+                document.getElementById('temp-val').textContent = data.temp.toFixed(1);
 
-            activeServerError = null;
-            document.getElementById('ph-val').textContent = data.ph.toFixed(2);
-            document.getElementById('tds-val').textContent = Math.round(data.tds);
-            document.getElementById('turb-val').textContent = data.turb.toFixed(1);
-            document.getElementById('temp-val').textContent = data.temp.toFixed(1);
+                lastUpdatedLabel = formatTimestamp(data.timestamp);
+                lastUpdatedEl.textContent = 'Last updated: ' + lastUpdatedLabel;
 
-            lastUpdatedLabel = formatTimestamp(data.timestamp);
-            lastUpdatedEl.textContent = 'Last updated: ' + lastUpdatedLabel;
+                const isMock = data.mode === 'mock';
+                if (isMock) {
+                    setBadge('MOCK', 'SIMULATION / MOCK MODE', 'badge-mock');
+                    sampleBanner.classList.add('visible');
+                    const nextSampleText = 'Active Vial: ' + (data.sample_name || 'Simulated Sample');
+                    if (sampleNameEl.textContent !== nextSampleText) {
+                        sampleNameEl.textContent = nextSampleText;
+                    }
+                } else {
+                    setBadge('LIVE', 'LIVE SERIAL', 'badge-live');
+                    sampleBanner.classList.remove('visible');
+                }
 
-            const isMock = data.mode === 'mock';
-            if (isMock) {
-                setBadge('MOCK', 'SIMULATION / MOCK MODE', 'badge-mock');
-                sampleBanner.classList.add('visible');
-                sampleNameEl.textContent = 'Active Vial: ' + (data.sample_name || 'Simulated Sample');
+                applyVerdict(data.status, isMock);
+                armStaleWatchdog('Telemetry stream stalled for more than 5 seconds. Check ESP32 connection or restart the server.');
+            };
+        }
+
+        streamToggle.addEventListener('click', function() {
+            if (!isPaused) {
+                isPaused = true;
+                closeStream();
+                streamToggle.setAttribute('aria-pressed', 'true');
+                streamToggle.textContent = 'Resume live stream';
+                setBadge('PAUSED', 'STREAM PAUSED', 'badge-paused');
             } else {
-                setBadge('LIVE', 'LIVE SERIAL', 'badge-live');
-                sampleBanner.classList.remove('visible');
+                isPaused = false;
+                streamToggle.setAttribute('aria-pressed', 'false');
+                streamToggle.textContent = 'Pause live stream';
+                setConnectingState('Resuming live telemetry stream...');
+                connectStream();
             }
+        });
 
-            applyVerdict(data.status, isMock);
-            armStaleWatchdog('Telemetry stream stalled for more than 5 seconds. Check ESP32 connection or restart the server.');
-        };
+        connectStream();
     </script>
 </body>
 </html>
@@ -378,7 +496,7 @@ def _is_valid_telemetry_payload(data):
     return True
 
 
-@app.route('/')
+@app.route("/")
 def index():
     return render_template_string(HTML_TEMPLATE)
 
@@ -471,8 +589,8 @@ def generate_serial_stream(port, baudrate=115200):
                 )
                 break
 
-            line = raw_line.decode('utf-8', errors='ignore').strip()
-            if line.startswith('{') and line.endswith('}'):
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if line.startswith("{") and line.endswith("}"):
                 try:
                     data = json.loads(line)
                 except json.JSONDecodeError:
@@ -489,17 +607,18 @@ def generate_serial_stream(port, baudrate=115200):
             pass
 
 
-@app.route('/stream')
+@app.route("/stream")
 def stream():
     headers = {
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
     }
-    if app.config.get('MOCK_MODE', False):
-        return Response(generate_mock_stream(), mimetype='text/event-stream', headers=headers)
+    if app.config.get("MOCK_MODE", False):
+        return Response(generate_mock_stream(), mimetype="text/event-stream", headers=headers)
 
-    serial_port = app.config.get('SERIAL_PORT')
+    serial_port = app.config.get("SERIAL_PORT")
     if not serial_port:
+
         def missing_port_stream():
             yield format_sse(
                 {
@@ -511,23 +630,26 @@ def stream():
                 },
                 event="error",
             )
-        return Response(missing_port_stream(), mimetype='text/event-stream', headers=headers)
 
-    return Response(generate_serial_stream(serial_port), mimetype='text/event-stream', headers=headers)
+        return Response(missing_port_stream(), mimetype="text/event-stream", headers=headers)
+
+    return Response(
+        generate_serial_stream(serial_port), mimetype="text/event-stream", headers=headers
+    )
 
 
 def build_arg_parser():
     parser = argparse.ArgumentParser(description="AquaCheck Web Telemetry Server")
     mode_group = parser.add_mutually_exclusive_group(required=True)
     mode_group.add_argument(
-        '--port',
+        "--port",
         type=str,
         default=None,
         help="Serial port for live ESP32 telemetry (e.g. /dev/ttyUSB0 or COM3)",
     )
     mode_group.add_argument(
-        '--mock',
-        action='store_true',
+        "--mock",
+        action="store_true",
         default=False,
         help="Run in simulated mock/demo mode (cannot be combined with --port)",
     )
@@ -541,16 +663,16 @@ def parse_args(argv=None):
 
 def configure_app(args):
     if args.port:
-        app.config['MOCK_MODE'] = False
-        app.config['SERIAL_PORT'] = args.port
+        app.config["MOCK_MODE"] = False
+        app.config["SERIAL_PORT"] = args.port
         print(f"[AquaCheck] Starting server with LIVE serial bridge on {args.port}...")
     else:
-        app.config['MOCK_MODE'] = True
-        app.config['SERIAL_PORT'] = None
+        app.config["MOCK_MODE"] = True
+        app.config["SERIAL_PORT"] = None
         print("[AquaCheck] Starting server in MOCK / DEMO mode...")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     cli_args = parse_args()
     configure_app(cli_args)
-    app.run(host='0.0.0.0', port=5000, debug=False)
+    app.run(host="0.0.0.0", port=5000, debug=False)
