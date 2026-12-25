@@ -5,8 +5,6 @@ Verifies mathematical transfer functions for pH Nernstian slope,
 TDS temperature normalization, and optical turbidity polynomial regression.
 """
 
-import math
-
 def calculate_nernst_slope(temp_c):
     """Returns electrode sensitivity slope (V/pH) at a given temperature."""
     r = 8.314462   # Universal gas constant

@@ -5,11 +5,12 @@ Provides real-time Server-Sent Events (SSE) telemetry from the ESP32 USB-UART in
 or simulates realistic multi-vial liquid sample testing in mock mode.
 """
 
-import time
+import argparse
 import json
 import random
-import argparse
+import time
 from datetime import datetime, timezone
+
 from flask import Flask, Response, render_template_string
 
 app = Flask(__name__)
