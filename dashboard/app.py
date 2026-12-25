@@ -7,18 +7,43 @@ or simulates realistic multi-vial liquid sample testing in mock mode.
 
 import argparse
 import atexit
+import ipaddress
 import json
+import os
 import queue
 import random
+import secrets
+import sys
 import threading
 import time
 from datetime import datetime, timezone
 
-from flask import Flask, Response, render_template_string
+from flask import Flask, Response, render_template_string, request
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_HTTP_PORT = 5000
+MAX_SSE_CLIENTS = 10
+SUBSCRIBER_QUEUE_SIZE = 32
+SSE_KEEPALIVE_SECONDS = 15.0
+AUTH_TOKEN_ENV_VAR = "AQUACHECK_AUTH_TOKEN"
+
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "connect-src 'self'; "
+    "img-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'none'; "
+    "frame-ancestors 'none'"
+)
 
 app = Flask(__name__)
 app.config["MOCK_MODE"] = False
 app.config["SERIAL_PORT"] = None
+app.config["MAX_SSE_CLIENTS"] = MAX_SSE_CLIENTS
+app.config["AUTH_TOKEN"] = None
 
 # Single SLS 614 & WHO threshold configuration synchronized with
 # evaluateWaterSafety() in firmware/aquacheck_esp32/aquacheck_esp32.ino (L380-L395).
@@ -458,7 +483,9 @@ HTML_TEMPLATE = """
                 return;
             }
             closeStream();
-            const currentSource = new EventSource('/stream');
+            const authToken = new URLSearchParams(window.location.search).get('token');
+            const streamUrl = authToken ? '/stream?token=' + encodeURIComponent(authToken) : '/stream';
+            const currentSource = new EventSource(streamUrl);
             evtSource = currentSource;
             armStaleWatchdog('No telemetry received within 5 seconds of connecting. Check ESP32 connection and server status.');
 
@@ -616,15 +643,65 @@ def _is_valid_telemetry_payload(data):
     return True
 
 
+def is_loopback_host(host):
+    """Return True if host refers to a loopback address (localhost, 127.0.0.0/8, ::1)."""
+    if not host:
+        return False
+    normalized = host.strip().lower()
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def _extract_request_token():
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        return auth_header[len("Bearer ") :].strip()
+    return request.args.get("token", "").strip()
+
+
+def _is_authorized():
+    expected = app.config.get("AUTH_TOKEN")
+    if not expected:
+        return True
+    provided = _extract_request_token()
+    if not provided:
+        return False
+    return secrets.compare_digest(provided, expected)
+
+
+@app.before_request
+def enforce_token_auth():
+    if request.endpoint in ("index", "stream") and not _is_authorized():
+        return Response(
+            json.dumps({"error": "Unauthorized. Provide a valid Bearer token."}),
+            status=401,
+            mimetype="application/json",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return None
+
+
+@app.after_request
+def apply_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+    return response
+
+
 @app.route("/")
 def index():
     return render_template_string(HTML_TEMPLATE, thresholds=SLS614_THRESHOLDS)
 
 
-def generate_mock_stream():
+def generate_mock_stream(stop_event=None):
     profile_idx = 0
     step = 0
-    while True:
+    while not (stop_event and stop_event.is_set()):
         profile = SAMPLE_PROFILES[profile_idx]
         # Add tiny realistic fluctuation
         temp = profile["temp"] + random.uniform(-0.1, 0.1)
@@ -643,7 +720,11 @@ def generate_mock_stream():
             "status": profile["status"],
         }
         yield format_sse(payload)
-        time.sleep(1.0)
+        if stop_event is not None:
+            if stop_event.wait(1.0):
+                break
+        else:
+            time.sleep(1.0)
 
         step += 1
         if step % 8 == 0:
@@ -702,7 +783,7 @@ class SerialBroadcaster:
         with self._lock:
             return self._state == "STOPPED"
 
-    def subscribe(self):
+    def subscribe(self, max_clients=None):
         """Register a bounded subscriber queue and lazily start the reader thread."""
         sub_queue = queue.Queue(maxsize=self.queue_maxsize)
         should_start = False
@@ -714,6 +795,9 @@ class SerialBroadcaster:
                     initial_frames.append(self._error_frame)
                 _enqueue_latest(sub_queue, None)
                 return sub_queue, initial_frames
+
+            if max_clients is not None and len(self._subscribers) >= max_clients:
+                return None, []
 
             self._subscribers.add(sub_queue)
             if not self._started:
@@ -899,9 +983,7 @@ def shutdown_serial_broadcaster(timeout=2.0):
 atexit.register(shutdown_serial_broadcaster)
 
 
-def generate_serial_stream(port, baudrate=115200):
-    broadcaster = get_serial_broadcaster(port, baudrate=baudrate)
-    sub_queue, initial_frames = broadcaster.subscribe()
+def _stream_from_serial_broadcaster(serial_broadcaster, sub_queue, initial_frames):
     try:
         for frame in initial_frames:
             yield frame
@@ -909,7 +991,7 @@ def generate_serial_stream(port, baudrate=115200):
             try:
                 frame = sub_queue.get(timeout=DEFAULT_SSE_KEEPALIVE_SECONDS)
             except queue.Empty:
-                if broadcaster.is_stopped():
+                if serial_broadcaster.is_stopped():
                     break
                 yield ": keepalive\n\n"
                 continue
@@ -917,7 +999,141 @@ def generate_serial_stream(port, baudrate=115200):
                 break
             yield frame
     finally:
-        broadcaster.unsubscribe(sub_queue)
+        serial_broadcaster.unsubscribe(sub_queue)
+
+
+def generate_serial_stream(port, baudrate=115200):
+    serial_broadcaster = get_serial_broadcaster(port, baudrate=baudrate)
+    sub_queue, initial_frames = serial_broadcaster.subscribe()
+    yield from _stream_from_serial_broadcaster(serial_broadcaster, sub_queue, initial_frames)
+
+
+class TelemetryBroadcaster:
+    """Shares a single telemetry reader thread across bounded SSE subscriber queues."""
+
+    def __init__(self, queue_size=SUBSCRIBER_QUEUE_SIZE):
+        self._queue_size = queue_size
+        self._lock = threading.Lock()
+        self._subscribers = set()
+        self._thread = None
+        self._stop_event = None
+        self._active_source = None
+        self._last_status_frame = None
+
+    def active_client_count(self):
+        with self._lock:
+            return len(self._subscribers)
+
+    @staticmethod
+    def _enqueue_drop_oldest(subscriber_queue, frame):
+        _enqueue_latest(subscriber_queue, frame)
+
+    def _publish(self, frame, source_thread=None):
+        with self._lock:
+            if source_thread is not None and self._thread is not source_thread:
+                return
+            if isinstance(frame, str) and frame.startswith("event: status\n"):
+                self._last_status_frame = frame
+            elif isinstance(frame, str) and frame.startswith("event: error\n"):
+                self._last_status_frame = None
+            subscribers = list(self._subscribers)
+        for sub_queue in subscribers:
+            self._enqueue_drop_oldest(sub_queue, frame)
+
+    def _run(self, mock_mode, serial_port, stop_event):
+        current = threading.current_thread()
+        stream_iter = (
+            generate_mock_stream(stop_event=stop_event)
+            if mock_mode
+            else generate_serial_stream(serial_port)
+        )
+        try:
+            for frame in stream_iter:
+                if stop_event.is_set():
+                    break
+                self._publish(frame, source_thread=current)
+        finally:
+            if hasattr(stream_iter, "close"):
+                stream_iter.close()
+            self._publish(None, source_thread=current)
+            with self._lock:
+                if self._thread is current:
+                    self._thread = None
+                    self._stop_event = None
+                    self._active_source = None
+                    self._last_status_frame = None
+
+    def subscribe(self, mock_mode, serial_port, max_clients=MAX_SSE_CLIENTS):
+        source = (bool(mock_mode), serial_port)
+        while True:
+            thread_to_join = None
+            with self._lock:
+                worker_alive = self._thread is not None and self._thread.is_alive()
+                worker_stopping = self._stop_event is not None and self._stop_event.is_set()
+                source_changed = self._active_source is not None and self._active_source != source
+                if worker_alive and (worker_stopping or source_changed):
+                    if self._stop_event is not None:
+                        self._stop_event.set()
+                    if source_changed:
+                        for sub_queue in list(self._subscribers):
+                            self._enqueue_drop_oldest(sub_queue, None)
+                    thread_to_join = self._thread
+                else:
+                    if len(self._subscribers) >= max_clients:
+                        return None
+                    sub_queue = queue.Queue(maxsize=self._queue_size)
+                    self._subscribers.add(sub_queue)
+                    if worker_alive:
+                        if self._last_status_frame is not None:
+                            self._enqueue_drop_oldest(sub_queue, self._last_status_frame)
+                    else:
+                        stop_event = threading.Event()
+                        worker = threading.Thread(
+                            target=self._run,
+                            args=(bool(mock_mode), serial_port, stop_event),
+                            daemon=True,
+                            name="aquacheck-telemetry-broadcaster",
+                        )
+                        self._stop_event = stop_event
+                        self._thread = worker
+                        self._active_source = source
+                        self._last_status_frame = None
+                        worker.start()
+                    return sub_queue
+            if thread_to_join is not None:
+                thread_to_join.join(timeout=2.0)
+
+    def unsubscribe(self, sub_queue):
+        with self._lock:
+            self._subscribers.discard(sub_queue)
+            if not self._subscribers and self._stop_event is not None:
+                self._stop_event.set()
+
+    def stop(self, timeout=2.0):
+        with self._lock:
+            if self._stop_event is not None:
+                self._stop_event.set()
+            for sub_queue in list(self._subscribers):
+                self._enqueue_drop_oldest(sub_queue, None)
+            self._subscribers.clear()
+            thread_to_join = self._thread
+        if thread_to_join is not None and thread_to_join.is_alive():
+            thread_to_join.join(timeout=timeout)
+
+
+broadcaster = TelemetryBroadcaster()
+atexit.register(broadcaster.stop)
+
+
+def _too_many_clients_response(max_clients):
+    return Response(
+        json.dumps(
+            {"error": f"Maximum concurrent SSE clients ({max_clients}) reached. Try again later."}
+        ),
+        status=503,
+        mimetype="application/json",
+        headers={"Retry-After": "5"},
+    )
 
 
 @app.route("/stream")
@@ -926,11 +1142,10 @@ def stream():
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
     }
-    if app.config.get("MOCK_MODE", False):
-        return Response(generate_mock_stream(), mimetype="text/event-stream", headers=headers)
-
+    mock_mode = bool(app.config.get("MOCK_MODE", False))
     serial_port = app.config.get("SERIAL_PORT")
-    if not serial_port:
+
+    if not mock_mode and not serial_port:
 
         def missing_port_stream():
             yield format_sse(
@@ -946,9 +1161,41 @@ def stream():
 
         return Response(missing_port_stream(), mimetype="text/event-stream", headers=headers)
 
-    return Response(
-        generate_serial_stream(serial_port), mimetype="text/event-stream", headers=headers
+    max_clients = int(app.config.get("MAX_SSE_CLIENTS", MAX_SSE_CLIENTS))
+    if not mock_mode:
+        serial_broadcaster = get_serial_broadcaster(serial_port)
+        sub_queue, initial_frames = serial_broadcaster.subscribe(max_clients=max_clients)
+        if sub_queue is None:
+            return _too_many_clients_response(max_clients)
+        return Response(
+            _stream_from_serial_broadcaster(serial_broadcaster, sub_queue, initial_frames),
+            mimetype="text/event-stream",
+            headers=headers,
+        )
+
+    subscriber_queue = broadcaster.subscribe(
+        mock_mode=True,
+        serial_port=None,
+        max_clients=max_clients,
     )
+    if subscriber_queue is None:
+        return _too_many_clients_response(max_clients)
+
+    def event_stream():
+        try:
+            while True:
+                try:
+                    frame = subscriber_queue.get(timeout=SSE_KEEPALIVE_SECONDS)
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+                    continue
+                if frame is None:
+                    break
+                yield frame
+        finally:
+            broadcaster.unsubscribe(subscriber_queue)
+
+    return Response(event_stream(), mimetype="text/event-stream", headers=headers)
 
 
 def build_arg_parser():
@@ -966,6 +1213,30 @@ def build_arg_parser():
         default=False,
         help="Run in simulated mock/demo mode (cannot be combined with --port)",
     )
+    parser.add_argument(
+        "--host",
+        type=str,
+        default=DEFAULT_HOST,
+        help=f"HTTP interface to bind (default: {DEFAULT_HOST}; non-loopback requires --token or {AUTH_TOKEN_ENV_VAR})",
+    )
+    parser.add_argument(
+        "--http-port",
+        type=int,
+        default=DEFAULT_HTTP_PORT,
+        help=f"HTTP port to listen on (default: {DEFAULT_HTTP_PORT})",
+    )
+    parser.add_argument(
+        "--token",
+        type=str,
+        default=None,
+        help=f"Shared Bearer token for dashboard auth (also read from {AUTH_TOKEN_ENV_VAR}; required for non-loopback --host)",
+    )
+    parser.add_argument(
+        "--max-clients",
+        type=int,
+        default=MAX_SSE_CLIENTS,
+        help=f"Maximum concurrent SSE /stream subscribers (default: {MAX_SSE_CLIENTS})",
+    )
     return parser
 
 
@@ -975,6 +1246,30 @@ def parse_args(argv=None):
 
 
 def configure_app(args):
+    if args.http_port < 1 or args.http_port > 65535:
+        raise ValueError("--http-port must be between 1 and 65535.")
+    if args.max_clients < 1:
+        raise ValueError("--max-clients must be at least 1.")
+
+    token = args.token if args.token is not None else os.environ.get(AUTH_TOKEN_ENV_VAR)
+    if token is not None:
+        token = token.strip() or None
+
+    if not is_loopback_host(args.host):
+        if not token:
+            raise ValueError(
+                f"Binding to non-loopback host '{args.host}' requires a shared bearer token "
+                f"via --token or the {AUTH_TOKEN_ENV_VAR} environment variable."
+            )
+        print(
+            f"[AquaCheck] WARNING: Binding to non-loopback host {args.host}:{args.http_port}. "
+            "Bearer token authentication is enforced on '/' and '/stream'.",
+            file=sys.stderr,
+        )
+
+    app.config["AUTH_TOKEN"] = token
+    app.config["MAX_SSE_CLIENTS"] = args.max_clients
+
     if args.port:
         app.config["MOCK_MODE"] = False
         app.config["SERIAL_PORT"] = args.port
@@ -987,5 +1282,9 @@ def configure_app(args):
 
 if __name__ == "__main__":
     cli_args = parse_args()
-    configure_app(cli_args)
-    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
+    try:
+        configure_app(cli_args)
+    except ValueError as exc:
+        print(f"[AquaCheck] Configuration error: {exc}", file=sys.stderr)
+        sys.exit(2)
+    app.run(host=cli_args.host, port=cli_args.http_port, debug=False, threaded=True)

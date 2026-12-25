@@ -103,10 +103,13 @@ python app.py --port /dev/ttyUSB0
 
 # Simulated multi-vial demo mode (no hardware required)
 python app.py --mock
-```
-> **Note:** `--port` and `--mock` are mutually exclusive—specify exactly one. Passing both exits with a CLI usage error so live sessions never fall back silently to simulated data.
 
-Open your browser at `http://localhost:5000` to visualize real-time water diagnostics.
+# Optional: expose on a non-loopback interface (requires a shared bearer token)
+python app.py --mock --host 0.0.0.0 --http-port 5000 --token "<secret-token>"
+```
+> **Note:** `--port` and `--mock` are mutually exclusive—specify exactly one. Passing both exits with a CLI usage error so live sessions never fall back silently to simulated data. By default, the server binds to `127.0.0.1:5000` and caps concurrent `/stream` subscribers (`--max-clients`, default `10`). Binding to a non-loopback `--host` requires `--token` (or `AQUACHECK_AUTH_TOKEN`) and enforces bearer authentication on `/` and `/stream`.
+
+Open your browser at `http://127.0.0.1:5000` (or `http://localhost:5000`) to visualize real-time water diagnostics.
 
 ---
 
