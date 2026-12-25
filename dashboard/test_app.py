@@ -6,10 +6,9 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import app as dashboard_app
 import pytest
 import serial
-
-import app as dashboard_app
 
 
 def _parse_sse_chunk(chunk):
@@ -108,7 +107,9 @@ class TestMockStream:
 
 class TestSerialStream:
     def test_missing_serial_port_emits_status_then_error(self):
-        with patch("serial.Serial", side_effect=serial.SerialException("No such file or directory")):
+        with patch(
+            "serial.Serial", side_effect=serial.SerialException("No such file or directory")
+        ):
             frames = list(dashboard_app.generate_serial_stream("/dev/nonexistent_tty"))
 
         assert len(frames) == 2
@@ -133,7 +134,10 @@ class TestSerialStream:
             OSError("Device disconnected"),
         ]
 
-        with patch("serial.Serial", return_value=fake_ser), patch("app.time.sleep", return_value=None):
+        with (
+            patch("serial.Serial", return_value=fake_ser),
+            patch("app.time.sleep", return_value=None),
+        ):
             frames = list(dashboard_app.generate_serial_stream("/dev/ttyUSB0"))
 
         assert len(frames) == 4
