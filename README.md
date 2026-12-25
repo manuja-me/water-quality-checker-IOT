@@ -97,8 +97,15 @@ An edge-computed, standalone embedded instrument designed for rapid, on-site dri
 ```bash
 cd dashboard
 pip install -r requirements.txt
-python app.py --port /dev/ttyUSB0   # or python app.py --mock for demo
+
+# Live ESP32 USB-serial telemetry (Linux/macOS example; use COM3 on Windows)
+python app.py --port /dev/ttyUSB0
+
+# Simulated multi-vial demo mode (no hardware required)
+python app.py --mock
 ```
+> **Note:** `--port` and `--mock` are mutually exclusive—specify exactly one. Passing both exits with a CLI usage error so live sessions never fall back silently to simulated data.
+
 Open your browser at `http://localhost:5000` to visualize real-time water diagnostics.
 
 ---
