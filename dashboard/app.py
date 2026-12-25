@@ -14,15 +14,43 @@ from datetime import datetime, timezone
 from flask import Flask, Response, render_template_string
 
 app = Flask(__name__)
-app.config['MOCK_MODE'] = False
-app.config['SERIAL_PORT'] = None
+app.config["MOCK_MODE"] = False
+app.config["SERIAL_PORT"] = None
 
 # Sample Simulation Profiles (for Demo / Mock Mode)
 SAMPLE_PROFILES = [
-    {"name": "Vial A: Deionized Water", "temp": 24.8, "ph": 7.05, "turb": 0.2, "tds": 15, "status": "SAFE"},
-    {"name": "Vial B: Municipal Tap Water", "temp": 25.1, "ph": 7.34, "turb": 1.4, "tds": 195, "status": "SAFE"},
-    {"name": "Vial C: Muddy Silt Runoff", "temp": 24.9, "ph": 6.92, "turb": 46.8, "tds": 320, "status": "UNSAFE_TURBIDITY"},
-    {"name": "Vial D: High-Saline Well", "temp": 25.5, "ph": 8.35, "turb": 1.8, "tds": 1380, "status": "HAZARDOUS_TDS"},
+    {
+        "name": "Vial A: Deionized Water",
+        "temp": 24.8,
+        "ph": 7.05,
+        "turb": 0.2,
+        "tds": 15,
+        "status": "SAFE",
+    },
+    {
+        "name": "Vial B: Municipal Tap Water",
+        "temp": 25.1,
+        "ph": 7.34,
+        "turb": 1.4,
+        "tds": 195,
+        "status": "SAFE",
+    },
+    {
+        "name": "Vial C: Muddy Silt Runoff",
+        "temp": 24.9,
+        "ph": 6.92,
+        "turb": 46.8,
+        "tds": 320,
+        "status": "UNSAFE_TURBIDITY",
+    },
+    {
+        "name": "Vial D: High-Saline Well",
+        "temp": 25.5,
+        "ph": 8.35,
+        "turb": 1.8,
+        "tds": 1380,
+        "status": "HAZARDOUS_TDS",
+    },
 ]
 
 HTML_TEMPLATE = """
@@ -378,7 +406,7 @@ def _is_valid_telemetry_payload(data):
     return True
 
 
-@app.route('/')
+@app.route("/")
 def index():
     return render_template_string(HTML_TEMPLATE)
 
@@ -471,8 +499,8 @@ def generate_serial_stream(port, baudrate=115200):
                 )
                 break
 
-            line = raw_line.decode('utf-8', errors='ignore').strip()
-            if line.startswith('{') and line.endswith('}'):
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if line.startswith("{") and line.endswith("}"):
                 try:
                     data = json.loads(line)
                 except json.JSONDecodeError:
@@ -489,17 +517,18 @@ def generate_serial_stream(port, baudrate=115200):
             pass
 
 
-@app.route('/stream')
+@app.route("/stream")
 def stream():
     headers = {
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
     }
-    if app.config.get('MOCK_MODE', False):
-        return Response(generate_mock_stream(), mimetype='text/event-stream', headers=headers)
+    if app.config.get("MOCK_MODE", False):
+        return Response(generate_mock_stream(), mimetype="text/event-stream", headers=headers)
 
-    serial_port = app.config.get('SERIAL_PORT')
+    serial_port = app.config.get("SERIAL_PORT")
     if not serial_port:
+
         def missing_port_stream():
             yield format_sse(
                 {
@@ -511,23 +540,26 @@ def stream():
                 },
                 event="error",
             )
-        return Response(missing_port_stream(), mimetype='text/event-stream', headers=headers)
 
-    return Response(generate_serial_stream(serial_port), mimetype='text/event-stream', headers=headers)
+        return Response(missing_port_stream(), mimetype="text/event-stream", headers=headers)
+
+    return Response(
+        generate_serial_stream(serial_port), mimetype="text/event-stream", headers=headers
+    )
 
 
 def build_arg_parser():
     parser = argparse.ArgumentParser(description="AquaCheck Web Telemetry Server")
     mode_group = parser.add_mutually_exclusive_group(required=True)
     mode_group.add_argument(
-        '--port',
+        "--port",
         type=str,
         default=None,
         help="Serial port for live ESP32 telemetry (e.g. /dev/ttyUSB0 or COM3)",
     )
     mode_group.add_argument(
-        '--mock',
-        action='store_true',
+        "--mock",
+        action="store_true",
         default=False,
         help="Run in simulated mock/demo mode (cannot be combined with --port)",
     )
@@ -541,16 +573,16 @@ def parse_args(argv=None):
 
 def configure_app(args):
     if args.port:
-        app.config['MOCK_MODE'] = False
-        app.config['SERIAL_PORT'] = args.port
+        app.config["MOCK_MODE"] = False
+        app.config["SERIAL_PORT"] = args.port
         print(f"[AquaCheck] Starting server with LIVE serial bridge on {args.port}...")
     else:
-        app.config['MOCK_MODE'] = True
-        app.config['SERIAL_PORT'] = None
+        app.config["MOCK_MODE"] = True
+        app.config["SERIAL_PORT"] = None
         print("[AquaCheck] Starting server in MOCK / DEMO mode...")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     cli_args = parse_args()
     configure_app(cli_args)
-    app.run(host='0.0.0.0', port=5000, debug=False)
+    app.run(host="0.0.0.0", port=5000, debug=False)
