@@ -1,13 +1,16 @@
-import os
-import sys
-from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
+from reportlab.lib.pagesizes import letter
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import inch
-from reportlab.platypus import (
-    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable, KeepTogether
-)
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.pdfgen import canvas
+from reportlab.platypus import (
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
+
 
 class NumberedCanvas(canvas.Canvas):
     def __init__(self, *args, **kwargs):
@@ -68,7 +71,6 @@ def create_pdf(filename="AquaCheck_Project_Proposal.pdf"):
     # Custom Palette
     c_primary = colors.HexColor("#0F2942")    # Deep Navy
     c_secondary = colors.HexColor("#1E5F8A")  # Technical Blue
-    c_accent = colors.HexColor("#0D9488")     # Aqua/Teal Accent
     c_dark = colors.HexColor("#1E293B")       # High-contrast Slate Body Text
     c_light = colors.HexColor("#F8FAFC")      # Light BG
     c_border = colors.HexColor("#CBD5E1")
